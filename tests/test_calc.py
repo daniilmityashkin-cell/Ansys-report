@@ -587,3 +587,105 @@ def test_load_figures_use_mpa(tmp_path):
     figs = make_load_figures(pack["data"], tmp_path / "img")
     assert [f.name for f in figs] == ["fig05_hydrostatic.png", "fig04_loads.png"] and all(f.stat().st_size > 10000 for f in figs)
     assert "кПа" not in (Path(__file__).parent.parent / "ansys_report/loads/figures.py").read_text(encoding="utf-8")
+
+
+def test_calc_negative_stresses_and_gamma_n_by_class(tmp_path):
+    """Отрицательные напряжения проверяются по модулю; γn зависит от класса КС и плотности; Excel использует MAX(INDEX(ABS(...),0))."""
+    from ansys_report.calc import gamma_n_for, design_resistance
+    assert gamma_n_for("КС-3а", 1000) == 1.20 and gamma_n_for("КС-3а", 1100) == 1.25
+    assert gamma_n_for("КС-3б", 1000) == 1.10 and gamma_n_for("KC-3б", 1200) == 1.20
+    assert gamma_n_for("КС-2а", 1000) == 1.05 and gamma_n_for("КС-2а", 1051) == 1.10
+    assert gamma_n_for("КС-2б", 1000) == 1.00 and gamma_n_for("КС-2б", 1051) == 1.05
+    assert round(design_resistance(325, 0.7, 1.20), 2) == 180.56
+    p = load_project(YAML)
+    p.raw["report_data"] = {"hazard_class": "КС-3а", "product_density_kg_m3": 1000}
+    p.results[0] = {**p.results[0], "membrane": -999.0, "fiber": -1000.0, "equivalent": 100.0}
+    c = calc_all(p)
+    assert c["gamma_n"] == 1.20 and round(c["R1"], 2) == 180.56
+    assert not c["belts"][0]["ok_mem"] and not c["belts"][0]["ok_fiber"] and not c["strength_ok"]
+    assert c["max_mem"] == 999.0 and c["max_fiber"] == 1000.0
+    x = build_excel(p, tmp_path / "chk.xlsx")
+    ws = openpyxl.load_workbook(x)["Проверка"]
+    assert ws["D6"].value.startswith("=MAX(INDEX(ABS(")
+
+
+def test_agent_worker_lock_before_claim_and_no_auto_diag(tmp_path, monkeypatch):
+    """Занятая блокировка не забирает заказ из очереди; _run_bat ловит таймаут; заглушки рисунков и авто-diag блокируются."""
+    import io
+    import os
+    import subprocess
+    import zipfile
+    import docx
+    import pytest
+    from ansys_report import agent
+    monkeypatch.setattr(agent, "WORK", tmp_path)
+    # 1. lock занят -> next_job не вызывается
+    lock = tmp_path / "agent.lock"
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    called = []
+    monkeypatch.setattr(agent, "next_job", lambda s, t: called.append(1))
+    assert agent.worker("http://site", "tok", once=True) == 0
+    assert called == []
+    lock.unlink()
+    # 2. таймаут _run_bat -> RuntimeError
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="cmd", timeout=5)
+    monkeypatch.setattr(subprocess, "call", boom)
+    with pytest.raises(RuntimeError, match="таймаут"):
+        agent._run_bat(tmp_path / "x.bat", {}, timeout=5)
+    # 3. quality gate: заглушка рисунка блокируется, пока не задан AR_ALLOW_MISSING_FIGS=1
+    bad_doc = tmp_path / "bad.docx"
+    d = docx.Document()
+    d.add_paragraph("[Рисунок не найден: fig01_general.png — положите экспорт из Ansys в папку images]")
+    d.save(bad_doc)
+    monkeypatch.delenv("AR_ALLOW_MISSING_FIGS", raising=False)
+    with pytest.raises(RuntimeError, match="fig01_general.png"):
+        agent._check_report_quality([bad_doc])
+    monkeypatch.setenv("AR_ALLOW_MISSING_FIGS", "1")
+    agent._check_report_quality([bad_doc])
+    monkeypatch.delenv("AR_ALLOW_MISSING_FIGS", raising=False)
+    # 4. diag.bat не запускается без AR_AUTO_DIAG=1
+    good_doc = tmp_path / "good.docx"
+    gd = docx.Document()
+    gd.add_paragraph("Чистый отчёт")
+    gd.save(good_doc)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Open_in_Ansys.bat", "@echo off\n")
+        z.writestr("Make_report.bat", "@echo off\n")
+    class FakeSite:
+        def __init__(self):
+            self.stages, self.uploaded = [], []
+        def status(self, s, m=""):
+            self.stages.append(s)
+        def download(self, dest):
+            dest.write_bytes(buf.getvalue())
+        def upload(self, path):
+            self.uploaded.append(path.name)
+    bats = []
+    def fake_run_bat(bat, env_extra, timeout=None):
+        bats.append(bat.name)
+        if bat.name == "Make_report.bat":
+            rep_dir = tmp_path / "model" / "report"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / "report.docx").write_bytes(good_doc.read_bytes())
+        return 0
+    monkeypatch.setattr(agent, "_run_bat", fake_run_bat)
+    monkeypatch.delenv("AR_AUTO_DIAG", raising=False)
+    fs = FakeSite()
+    assert agent._run({"server": "http://site", "gid": 42, "token": "t"}, fs) == 0
+    assert "diag.bat" not in bats and "report.docx" in fs.uploaded and fs.stages[-1] == "done"
+
+
+def test_launcher_bats_preserve_errorlevel(tmp_path):
+    """Все .bat пакета сохраняют ERRORLEVEL перед echo/pause и возвращают его через exit /b %RC%."""
+    from ansys_report.loads.launcher import write_open_package
+    step = tmp_path / "m.step"; step.write_text("S")
+    zones = tmp_path / "z.csv"; zones.write_text("h\n")
+    loads = tmp_path / "l.py"; loads.write_text("LOADS={}\n")
+    pkg = write_open_package(tmp_path / "pkg", step, zones, loads)
+    for name in ("Open_in_Ansys.bat", "Make_report.bat", "Make_ideal.bat"):
+        txt = (pkg / name).read_text(encoding="ascii")
+        assert 'set "RC=%ERRORLEVEL%"' in txt and "exit /b %RC%" in txt, name
+    assert 'if "%RC%"=="0"' in (pkg / "Make_report.bat").read_text(encoding="ascii")
+

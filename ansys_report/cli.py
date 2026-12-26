@@ -136,7 +136,11 @@ def main(argv=None) -> int:
         from .ansys_connect import ConnectError
         anketa = {k: d for k, _, d in FIELDS}
         if a.anketa:
-            anketa.update({k: v for k, v in json.loads(Path(a.anketa).read_text(encoding="utf-8-sig")).items() if str(v).strip()})
+            anketa_path = Path(a.anketa)
+            anketa.update({k: v for k, v in json.loads(anketa_path.read_text(encoding="utf-8-sig")).items() if str(v).strip()})
+            sf_csv = anketa_path.parent / "survey_full.csv"
+            if sf_csv.exists():
+                anketa["survey_full_csv"] = str(sf_csv)
         from .settings import ModelSettings
         import os
         os.environ.setdefault("ANSYS_REPORT_IMAGES", "report")            # картинки только тех случаев, что идут в отчёт

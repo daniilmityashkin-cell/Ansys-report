@@ -703,3 +703,148 @@ def test_server_calc_queue(site):
     finally:
         agent.next_job, agent.WORK = orig, orig_work
     assert ran == [5]
+
+
+def test_worker_error_refunds_credit_once(tmp_path):
+    """При server_calc=True ошибка воркера возвращает кредит ровно 1 раз; при server_calc=False - не возвращает."""
+    def make_case(sub, server_calc):
+        app = create_app(Settings(data_dir=tmp_path / sub, inline_jobs=True, secret_key="t" * 32, server_calc=server_calc))
+        c = TestClient(app)
+        register(c)
+        _buy_pack(c, 10)
+        tok = csrf_of(c, "/new/table")
+        data = {"csrf": tok, "title": "РВС-Р", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+                "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+                "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+                "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+        gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+        _pay_fake(c, gen)
+        return app, c, gen
+    app_s, cs, gs = make_case("srv", True)
+    gids = int(gs.rsplit("/", 1)[1])
+    with app_s.state.Session() as db:
+        from server.models import User, Generation
+        assert db.query(User).one().credits == 9 and db.get(Generation, gids).charged == "credit"
+    H = {"Authorization": f"Bearer {app_s.state.settings.worker_token}"}
+    job = TestClient(app_s).post("/worker/next", headers=H).json()
+    TestClient(app_s).post(f"/agent/{gids}/status?t={job['t']}", json={"stage": "error", "message": "boom"})
+    TestClient(app_s).post(f"/agent/{gids}/status?t={job['t']}", json={"stage": "error", "message": "boom2"})
+    with app_s.state.Session() as db:
+        from server.models import User, Generation
+        assert db.query(User).one().credits == 10 and db.get(Generation, gids).charged == "refunded"
+    app_c, cc, gc = make_case("cli", False)
+    m = re.search(r'href="ansysreport://run\?[^"]*g=(\d+)&amp;t=([0-9a-f]+)"', cc.get(gc).text)
+    TestClient(app_c).post(f"/agent/{m.group(1)}/status?t={m.group(2)}", json={"stage": "error", "message": "client err"})
+    with app_c.state.Session() as db:
+        from server.models import User
+        assert db.query(User).one().credits == 9
+
+
+def test_login_limiter_uses_client_ip_and_evicts(tmp_path):
+    """За прокси (trust_proxy=True) блокировка учитывает X-Forwarded-For, а LoginLimiter чистит старые ключи."""
+    from server.auth import LoginLimiter
+    import time
+    lim = LoginLimiter(limit=2, window=0.05, max_keys=4)
+    for i in range(6):
+        lim.fail(f"ip{i}")
+    assert len(lim.fails) <= 4
+    time.sleep(0.06)
+    lim.fail("ip_fresh")
+    assert lim.fails["ip_fresh"][0] == 1
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32, trust_proxy=True))
+    c1 = TestClient(app)
+    register(c1, email="u@example.com", password="correct horse battery")
+    c2 = TestClient(app)
+    tok = csrf_of(c2, "/login")
+    for _ in range(5):
+        r = c2.post("/login", data={"email": "u@example.com", "password": "wrong", "csrf": tok}, headers={"X-Forwarded-For": "1.1.1.1"})
+        assert r.status_code == 400
+    assert c2.post("/login", data={"email": "u@example.com", "password": "wrong", "csrf": tok}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 429
+    c3 = TestClient(app)
+    tok3 = csrf_of(c3, "/login")
+    ok = c3.post("/login", data={"email": "u@example.com", "password": "correct horse battery", "csrf": tok3},
+                 headers={"X-Forwarded-For": "2.2.2.2"}, follow_redirects=False)
+    assert ok.status_code == 303
+
+
+def test_step_jobs_survive_multi_worker_state(tmp_path):
+    """Состояние /studio/step хранится в state.json на диске (доступно второму процессу uvicorn); плохие токены -> 404."""
+    import time
+    from server.app import _write_json_atomic
+    s1 = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32))
+    c1 = TestClient(s1)
+    register(c1, email="w@example.com")
+    with s1.state.Session() as db:
+        from server.models import User
+        uid = db.query(User).one().id
+    tok = "AbCdEfGh1234"
+    d = tmp_path / "studio" / str(uid) / tok
+    d.mkdir(parents=True)
+    (d / "Стенка.step").write_bytes(b"ISO-STEP")
+    _write_json_atomic(d / "state.json", {"uid": uid, "state": "done", "updated": time.time(), "files": ["Стенка.step"], "error": ""})
+    # второй экземпляр приложения (имитация второго процесса uvicorn)
+    s2 = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32))
+    c2 = TestClient(s2)
+    tok_login = csrf_of(c2, "/login")
+    assert c2.post("/login", data={"email": "w@example.com", "password": "correct horse battery", "csrf": tok_login}, follow_redirects=False).status_code == 303
+    assert c2.get(f"/studio/step/{tok}").json()["state"] == "done"
+    assert c2.get(f"/studio/step/{tok}/file/Стенка.step").content == b"ISO-STEP"
+    assert c2.get("/studio/step/bad!tok").status_code == 404
+
+
+def test_paired_full_survey_extracted_from_workbook(site):
+    """При загрузке книги Excel с листами «Т-001 пустой» и «Т-001 полный» сохраняется survey_full.csv с данными полного листа."""
+    import io
+    from openpyxl import Workbook
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, base_val in (("Т-001 полный", 100), ("Т-001 пустой", 10)):
+        ws = wb.create_sheet(name)
+        ws["B1"], ws["C1"] = 14250, 28500
+        row = 3
+        for belt, level in enumerate((1490, 2980, 4470), 1):
+            for k in range(1, 16):
+                ws.cell(row, 2, k); ws.cell(row, 3, base_val + belt); ws.cell(row, 4, 85 - 24 * (k - 1))
+                ws.cell(row, 5, 14240); ws.cell(row, 7, level)
+                row += 1
+            ws.cell(row, 2, 1); ws.cell(row, 3, base_val + belt); ws.cell(row, 4, -275); ws.cell(row, 7, level)
+            row += 2
+    buf = io.BytesIO()
+    wb.save(buf)
+    c = TestClient(site)
+    register(c)
+    xl = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    tok = csrf_of(c, "/new/table")
+    r = c.post("/new/table", data={"csrf": tok, "title": "Т-001", "thicknesses": "13 12 11", "rows_are": "belts", "sheet": "Т-001 пустой",
+                                   "l_on": "1", "l_density": "1", "l_fill": "3", "l_hydro": "3", "l_overp": "0", "l_vac": "0",
+                                   "l_snow": "IV", "l_wind": "II", "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "325",
+                                   "l_ins_t": "0", "l_ins_rho": "140"},
+               files={"xlsx": ("t001.xlsx", buf.getvalue(), xl)}, follow_redirects=False)
+    assert r.status_code == 303, r.text[:300]
+    gen = r.headers["location"]
+    gid = gen.rsplit("/", 1)[1]
+    sf = site.state.settings.data_dir / "generations" / gid / "survey_full.csv"
+    assert sf.exists() and "101" in sf.read_text(encoding="utf-8") and "\n11," not in sf.read_text(encoding="utf-8")
+    _pay_fake(c, gen)
+    pkg_sf = site.state.settings.data_dir / "generations" / gid / "result" / "ansys_model" / "survey_full.csv"
+    assert pkg_sf.exists() and "101" in pkg_sf.read_text(encoding="utf-8")
+
+
+def test_agent_upload_accepts_pdf(site):
+    """Загрузка готового PDF-отчёта через /agent/{gid}/upload разрешена."""
+    c = TestClient(site)
+    register(c)
+    tok_f = csrf_of(c, "/new/table")
+    data = {"csrf": tok_f, "title": "РВС-PDF", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+            "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+            "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+            "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+    gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+    gid = int(gen.rsplit("/", 1)[1])
+    _pay_fake(c, gen)
+    H = {"Authorization": f"Bearer {site.state.settings.worker_token}"}
+    job = TestClient(site).post("/worker/next", headers=H).json()
+    assert job["gid"] == gid
+    assert TestClient(site).post(f"/agent/{gid}/upload?t={job['t']}", files={"file": ("report.pdf", b"%PDF-1.4")}).status_code == 200
+    assert "report.pdf" in c.get(f"{gen}/agent.json").json()["files"]
+

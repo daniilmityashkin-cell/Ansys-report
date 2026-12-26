@@ -14,7 +14,14 @@ from .project import Project
 from . import text_ru as T
 
 TEMPLATE = Path(__file__).parent / "templates" / "base.docx"
-ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV"]
+ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+         "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX"]
+
+
+def _roman(idx: int) -> str:
+    return ROMAN[idx] if 0 <= idx < len(ROMAN) else str(idx + 1)
+
+
 CENTER = WD_ALIGN_PARAGRAPH.CENTER
 MATH_NS = ('xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" '
            'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"')
@@ -163,12 +170,14 @@ class Report:
         self._set_cell_text(tbl.rows[0].cells[0].paragraphs[0], t["name"])
         self._set_cell_text(tbl.rows[0].cells[2].paragraphs[1], f"№ {r['number']}")
         fp = sec.footer.paragraphs[0]
-        runs = [x for x in fp.runs if x.text]
-        runs[0].text = str(r["year"]); runs[1].text = ""  # «202»+«6»
+        self._set_cell_text(fp, str(r["year"]))
 
     @staticmethod
     def _set_cell_text(par, text):
         runs = [x for x in par.runs if x.text is not None]
+        if not runs:
+            Report._run(par, text, 12)
+            return
         runs[0].text = text
         for x in runs[1:]: x.text = ""
 
@@ -295,12 +304,16 @@ class Report:
             rho_t = float(t.get("product_density") or 0) / 1000
             self.body(f"Верхний аварийный уровень налива продукта по проекту составляет – {fmt(t['fill_level']/1000)} м. "
                       f"Плотность хранимого продукта составляет {fmt(rho_t, 1 if abs(rho_t * 10 - round(rho_t * 10)) < 1e-9 else 3)} т/м3.")
-        groups = T.thickness_groups(th).replace("первого –", "первого пояса стенки резервуара –", 1)
+        groups = T.thickness_groups(th)
+        if groups.startswith("первого –"):
+            thick_line = "Номинальная толщина " + groups.replace("первого –", "первого пояса стенки резервуара –", 1) + "."
+        else:
+            thick_line = "Номинальная толщина поясов стенки резервуара: " + groups + "."
         steel = f"Стенка резервуара состоит из листов стали {m['name']}" + (f", {m['standard']}" if (m.get("standard") or "").strip() else "") + ". "
-        self.body(steel + "Номинальная толщина " + groups + ".")
+        self.body(steel + thick_line)
         self.body("Предельное отклонение от вертикали каждого листа любого пояса стенки ограничивается величиной 1/200 вертикального расстояния "
                   "от окрайки днища до контролируемого пояса стенки. Соответствующие значения предельных отклонений для "
-                  f"I - {ROMAN[n-1]} поясов стенки составляют " + " – ".join(g3(x) for x in c["limits_dev"]) + " мм.")
+                  f"I - {_roman(n-1)} поясов стенки составляют " + " – ".join(g3(x) for x in c["limits_dev"]) + " мм.")
         self.body("Отклонения стенки от вертикали в каждом поясе замерялись в плоскостях x = " + " – ".join(fmt(h, 0) for h in c["heights"]) + " мм.")
         self.body("Основные характеристики РВС представлены в таблице 1. Толщины стенок по поясам представлены в таблице 2"
                   + (f" согласно {t['kmd']}." if (t.get("kmd") or "").strip() else "."))
@@ -308,7 +321,7 @@ class Report:
         rows = self.object_rows_ref() if rd else self.object_rows()
         self.table(["Наименование величин", "Значение"], rows, widths=[11, 5], caption="Характеристика объекта исследования")
         self.page_break()
-        rows = [[f"{ROMAN[i]} пояс", fmt(x), fmt(x)] for i, x in enumerate(th)]
+        rows = [[f"{_roman(i)} пояс", fmt(x), fmt(x)] for i, x in enumerate(th)]
         if t.get("bottom_thickness"):
             rows.append(["Днище резервуара", fmt(t["bottom_thickness"]), fmt(t["bottom_thickness"])])
         tb = self.table(["Обозначение элемента", "Номинальная толщина стенки, мм", "Расчетная толщина стенки, мм"], rows,
@@ -332,11 +345,12 @@ class Report:
                         caption="механические характеристики используемых материалов", widths=[2.4, 2.4, 2.6, 2.7, 2.4, 2.4, 2.4], size=11)
         self._cell_rich(tb.rows[1].cells[2], self._pow10(float(m["young_modulus_mpa"]) * 1e6), size=11, align=CENTER)
         self.body("Согласно ГОСТ 31385-2023 и СП 16.13330.2020:")
+        denom = f"{c['gamma_m']:g}∙{c['gamma_n']:g}"
         for label, gc, key in ((f"Расчетные сопротивления для 1го пояса:", "0.7", "R1"), (f"Расчетные сопротивления для 2-{n} го поясов:", "0.8", "R2")):
             self.body(label)
-            self.formula(["R=", (f"{g3(sy)}∙{gc}∙1.0", "1.05∙1.05"), f"={fmt(c[key], 2)} МПа"])
+            self.formula(["R=", (f"{g3(sy)}∙{gc}∙1.0", denom), f"={fmt(c[key], 2)} МПа"])
         self.body("Зона сопряжения стенки с днищем (уторный узел) при необходимости расчета с учетом развития пластических деформаций:")
-        self.formula(["R=", (f"{g3(sy)}∙1.2∙1.0", "1.05∙1.05"), f"={fmt(c['Rutor'], 2)} МПа"])
+        self.formula(["R=", (f"{g3(sy)}∙1.2∙1.0", denom), f"={fmt(c['Rutor'], 2)} МПа"])
         last = T.ORD_NOM[n - 1] if n <= len(T.ORD_NOM) else f"{n}-й"
         self.body(f"Напряжения в первом поясе не должны превышать {int(c['R1'])} МПа, со второго по {last} пояс не должны превышать {int(c['R2'])} МПа. "
                   f"При субмоделировании уторного шва РВС напряжения не должны превышать {int(c['Rutor'])} МПа.")
@@ -614,7 +628,7 @@ class Report:
                  + ("обеспечена." if c["strength_ok"] else "НЕ обеспечена.")]
         i = res.get("ideal")
         if i:
-            ok_i = i.get("membrane", 0) <= c["allow"] and i.get("fiber", 0) <= c["allow3"] and i.get("equivalent", 0) <= c["allow3"]
+            ok_i = abs(i.get("membrane", 0)) <= c["allow"] and abs(i.get("fiber", 0)) <= c["allow3"] and abs(i.get("equivalent", 0)) <= c["allow3"]
             items.append(f"Максимальные эквивалентные напряжения в стенке идеального РВС составили {fmt(i['equivalent'])} МПа, мембранные напряжения {fmt(i['membrane'])} МПа, "
                          f"фибровые напряжения {fmt(i['fiber'])} МПа" + (f", максимальные перемещения {fmt(i['deform_mm'])} мм" if i.get("deform_mm") else "")
                          + f". Допустимые расчетные сопротивления согласно ГОСТ 31385-2023 для 1го пояса составили {int(c['R1'])} МПа, 2-{n} го пояса составили "
@@ -639,6 +653,41 @@ class Report:
             par = self.body(f"{k}. {x}")
             par.paragraph_format.keep_together = True
 
+    def _appendix_survey_table(self, dev, n: int, nb: int, step: float):
+        """Таблица 1.1 / 1.2 приложения 3: двухуровневая шапка, высоты поясов, подсветка > ±(H/200+30), строки допусков."""
+        t = self.d.add_table(rows=2, cols=nb + 1)
+        t.style = "Table Grid"; t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        h0, h1 = t.rows
+        self._merge_text(h0.cells[0], h1.cells[0], "№ обр.", size=8)
+        self._merge_text(h0.cells[1], h0.cells[nb], "Отклонения стенки от вертикали по поясам, мм", size=8)
+        for b in range(nb):
+            self._cell(h1.cells[b + 1], f"{_roman(b)}\n({int(round(step * (b + 1)))} мм)", bold=True, align=CENTER, size=7)
+        for r in (h0, h1):
+            self._repeat_header(r)
+        lim1 = [step * (b + 1) / 200.0 for b in range(nb)]
+        lim2 = [x + 30.0 for x in lim1]
+        for i in range(n):
+            cells = t.add_row().cells
+            self._cell(cells[0], str(i + 1), align=CENTER, size=8)
+            for b in range(nb):
+                val = float(dev[b][i])
+                txt = str(int(val)) if val.is_integer() else fmt(val)
+                self._cell(cells[b + 1], txt, align=CENTER, red=(abs(val) > lim2[b]), size=8)
+        for label, lims in (("Допуск ±H/200", lim1), ("±(H/200+30)", lim2)):
+            cells = t.add_row().cells
+            self._cell(cells[0], label, bold=True, align=WD_ALIGN_PARAGRAPH.LEFT, size=7)
+            for b, lim in enumerate(lims):
+                self._cell(cells[b + 1], f"±{trim(lim, 1)}", bold=True, align=CENTER, size=7)
+        t.autofit = False
+        first_w = 2.0
+        col_w = round((17.0 - first_w) / max(nb, 1), 2)
+        for r in t.rows:
+            r.cells[0].width = Cm(first_w)
+            for b in range(nb):
+                r.cells[b + 1].width = Cm(col_w)
+        self.para(indent=0)
+        return t
+
     def appendices(self):
         self.h1("Приложение 1 – Перечень использованной при техническом диагностировании нормативной технической и методической документации", new_page=True)
         for k, x in enumerate(T.NORMS_FULL, 1): self.body(f"{k}. {x}")
@@ -649,12 +698,14 @@ class Report:
         self.body("1. Исходные данные")
         n = self.p.raw["survey"]["points_per_belt"]
         nb = len(self.p.tank["belts_thickness"])
+        step = float(self.p.tank["belt_height"])
         for title, dev in (("Таблица 1.1 – Отклонения стенки от вертикали полного резервуара.", self.p.survey_full),
                            ("Таблица 1.2 – Отклонения стенки от вертикали резервуара после опорожнения.", self.p.survey_empty)):
             self.para(title, align=WD_ALIGN_PARAGRAPH.LEFT, indent=0, keep_next=True, space_before=6, space_after=3)
-            hdr = ["Образующая"] + [f"{ROMAN[b]}" for b in range(nb)]
-            rows = [[i + 1] + [int(dev[b][i]) if float(dev[b][i]).is_integer() else fmt(dev[b][i]) for b in range(nb)] for i in range(n)]
-            self.table(hdr, rows, size=9)
+            self._appendix_survey_table(dev, n, nb, step)
+        if self.p.survey_full == self.p.survey_empty:
+            self.para("Примечание: при расчёте представлены замеры в одном состоянии наполнения, таблицы 1.1 и 1.2 совпадают.",
+                      italic=True, size=10, indent=0, space_after=6)
         self.body("2. Требование к моделированию геометрической модели:")
         for line in T.REQUIREMENTS: self.body(line)
 
@@ -686,6 +737,44 @@ def trim(x: float, nd: int = 3) -> str:
 def cyr(s: str) -> str:
     """Тип местности латиницей (A, B, C) → кириллицей, как в эталоне."""
     return str(s).translate(str.maketrans("ABC", "АВС"))
+
+
+def update_toc_and_export_pdf(docx_path: Path, timeout_s: int = 120) -> Path | None:
+    """Обновляет оглавление и сохраняет PDF (Word COM на Windows или LibreOffice). Ошибки не ломают сборку."""
+    import os
+    import shutil
+    import subprocess
+    docx_path = Path(docx_path).resolve()
+    pdf_path = docx_path.with_suffix(".pdf")
+    try:
+        if os.name == "nt":
+            env = dict(os.environ, AR_DOCX_IN=str(docx_path), AR_PDF_OUT=str(pdf_path))
+            ps = (
+                "$ErrorActionPreference='Stop';"
+                "$w=New-Object -ComObject Word.Application;$w.Visible=$false;$w.DisplayAlerts=0;"
+                "try{$d=$w.Documents.Open($env:AR_DOCX_IN);$d.Fields.Update();"
+                "if($d.TablesOfContents.Count -ge 1){$d.TablesOfContents.Item(1).Update()};"
+                "$d.Save();$d.SaveAs2($env:AR_PDF_OUT,17);$d.Close($false)}"
+                "finally{$w.Quit()}"
+            )
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_s,
+            )
+            if r.returncode == 0 and pdf_path.exists():
+                return pdf_path
+        else:
+            soffice = shutil.which("soffice") or shutil.which("libreoffice")
+            if soffice:
+                r = subprocess.run(
+                    [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(docx_path.parent), str(docx_path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_s,
+                )
+                if r.returncode == 0 and pdf_path.exists():
+                    return pdf_path
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 def build_report(p: Project, out: Path) -> tuple[Path, list[str]]:

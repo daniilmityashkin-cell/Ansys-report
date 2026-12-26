@@ -171,3 +171,45 @@ def test_site_sends_events_and_lead_to_crm(tmp_path):
         olga = db.query(Contact).filter(Contact.email == "olga@neft.ru").one()
         d = db.query(Deal).filter(Deal.contact_id == olga.id).one()
         assert d.stage in ("Ожидает оплаты", "Оплачено", "Отчёт выдан")
+
+
+def test_crm_security_limiter_open_redirect_and_filters(tmp_path):
+    """CRM: 429 после 5 неверных входов, защита от open redirect по Referer, безопасные фильтры сегмента и логирование ошибок Notifier."""
+    import json
+    from crm.notify import Notifier
+    app = _crm(tmp_path)
+    c = TestClient(app)
+    for _ in range(5):
+        assert _login(c, pw="wrong").status_code == 400
+    assert _login(c, pw="wrong").status_code == 429
+    # свежий клиент с другого IP через proxy header может войти
+    app2 = create_app(Settings(data_dir=tmp_path / "crm2", api_token=TOKEN, admin_email="boss@example.com", admin_password="secret-pass-1",
+                               send_inline=False, trust_proxy=True, smtp_host="127.0.0.1", smtp_port=1, mail_from="a@b.ru"))
+    c2 = TestClient(app2)
+    tok = _csrf(c2, "/login")
+    assert c2.post("/login", data={"csrf": tok, "email": "boss@example.com", "password": "secret-pass-1"},
+                   headers={"X-Forwarded-For": "9.9.9.9"}, follow_redirects=False).status_code == 303
+    # open redirect на task_new / task_done / deal_save
+    r = c2.post("/tasks", data={"csrf": _csrf(c2, "/tasks"), "title": "Проверка"},
+                headers={"referer": "https://evil.example/phish"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/tasks"
+    with app2.state.Session() as db:
+        tid = db.query(Task).one().id
+    r2 = c2.post(f"/tasks/{tid}/done", data={"csrf": _csrf(c2, "/tasks")},
+                 headers={"referer": "//evil.example/phish"}, follow_redirects=False)
+    assert r2.status_code == 303 and r2.headers["location"] == "/tasks"
+    # безопасные фильтры сегмента + кириллица + невалидный JSON
+    rs = c2.post("/segments", data={"csrf": _csrf(c2, "/contacts"), "name": "Сег", "filters": json.dumps({"source": "тест & 1", "evil": "x"})},
+                 follow_redirects=False)
+    assert rs.status_code == 303 and "evil=" not in rs.headers["location"] and "%26" in rs.headers["location"]
+    assert c2.post("/segments", data={"csrf": _csrf(c2, "/contacts"), "name": "Плохой", "filters": "{broken"}, follow_redirects=False).headers["location"] == "/contacts"
+    # Notifier.email(..., sync=True) фиксирует ошибку в last_error и notify.log и не пишет «Отправлено письмо»
+    TestClient(app2).post("/api/v1/leads", json={"email": "klient@example.com", "name": "К"}, headers={"Authorization": f"Bearer {TOKEN}"})
+    with app2.state.Session() as db:
+        cid = db.query(Contact).one().id
+    c2.post(f"/contacts/{cid}/activity", data={"csrf": _csrf(c2, f"/contacts/{cid}"), "kind": "email", "send": "1", "subject": "Тест", "text": "Привет"})
+    card = c2.get(f"/contacts/{cid}").text
+    assert "Письмо НЕ отправлено" in card and "Отправлено письмо" not in card
+    assert (tmp_path / "crm2" / "notify.log").exists()
+    assert Notifier(app2.state.settings).telegram("hi", sync=True) is False
+

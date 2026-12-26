@@ -1,9 +1,12 @@
 """Сайт: регистрация и вход, кабинет, замеры → проверка → оплата → геометрия, пакеты генераций."""
 from __future__ import annotations
+import contextlib
 import datetime as dt
 import io
 import json
+import os
 import re
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -13,7 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 
 from .config import Settings
 from .db import make_session_factory
@@ -32,6 +35,12 @@ HERE = Path(__file__).parent
 PUBLIC_FILE_EXT = {".docx", ".step", ".igs", ".csv", ".json", ".html", ".png", ".py", ".txt", ".bat", ".wbjn"}
 
 
+def _write_json_atomic(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     st = settings or Settings()
     engine, Session = make_session_factory(st.db_url)
@@ -43,6 +52,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     templates.env.filters["rub"] = lambda n: f"{int(n):,}".replace(",", "\u00a0")       # 12000 -> 12 000
     templates.env.globals["min_unit"] = min((p // n for n, p in st.packs.items()), default=0)    # самая низкая цена генерации в пакетах
     limiter = LoginLimiter()
+    ip_limiter = LoginLimiter(limit=20, window=300.0)
+    q_thread_lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _queue_lock():
+        lock_path = st.data_dir / "worker_queue.lock"
+        with q_thread_lock:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(lock_path, "a+b") as lf:
+                if os.name == "nt":
+                    import msvcrt
+                    lf.seek(0)
+                    lf.write(b"0")
+                    lf.flush()
+                    lf.seek(0)
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lf.seek(0)
+                        msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _write_agent_status(gid: int, rec: dict, db=None) -> None:
+        ad = gen_dir(gid) / "agent"
+        ad.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(ad / "status.json", rec)
+        stage = rec.get("stage") or None
+        updated = rec.get("updated")
+        if db is not None:
+            db.execute(update(Generation).where(Generation.id == gid).values(agent_stage=stage, agent_updated=updated))
+        else:
+            with Session() as s:
+                s.execute(update(Generation).where(Generation.id == gid).values(agent_stage=stage, agent_updated=updated))
+                s.commit()
+
+    def _refund_generation_credit(db, gid: int) -> bool:
+        res = db.execute(
+            update(Generation)
+            .where(Generation.id == gid, Generation.charged.in_(("credit", "payment")))
+            .values(charged="refunded")
+        )
+        if res.rowcount != 1:
+            return False
+        g = db.get(Generation, gid)
+        if g:
+            db.execute(
+                update(User)
+                .where(User.id == g.user_id)
+                .values(credits=func.coalesce(User.credits, 0) + 1)
+            )
+            crm.log(db, "credit_refund", user_id=g.user_id, commit=False, generation=gid)
+        return True
 
     SCTX = {"shapes": SHAPES, "roof_shapes": ROOF_SHAPES}
 
@@ -64,13 +132,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             g.status, g.error = ("done", "") if not error else ("error", error)
             crm.log(db, "job_error" if error else "files_ready", user_id=g.user_id, commit=False, generation=gid, error=error[:200] if error else "")
             if not error and st.server_calc and (gen_dir(gid) / "result" / "ansys_model").exists():     # отчёт считает наш расчётный сервер
-                ad = gen_dir(gid) / "agent"
-                ad.mkdir(parents=True, exist_ok=True)
-                (ad / "status.json").write_text(json.dumps({"stage": "queued", "message": "", "updated": time.time()}), encoding="utf-8")
-            if error and g.charged == "credit":                      # ошибка расчёта: генерация возвращается в пакет
-                u = db.get(User, g.user_id)
-                u.credits = (u.credits or 0) + 1
-                g.charged = "refunded"
+                _write_agent_status(gid, {"stage": "queued", "message": "", "updated": time.time()}, db)
+            if error:                                                  # ошибка расчёта: генерация возвращается в пакет
+                _refund_generation_credit(db, gid)
             db.commit()
     runner = JobRunner(st.workers, st.inline_jobs, on_done)
     app.state.settings, app.state.Session, app.state.runner = st, Session, runner
@@ -197,15 +261,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if bad:
             return bad
         email = normalize_email(email)
-        key = f"{request.client.host if request.client else '-'}|{email}"
-        if limiter.blocked(key):
+        ip = client_ip(request) or "-"
+        key = f"{ip}|{email}"
+        if limiter.blocked(key) or ip_limiter.blocked(ip):
             return render(request, "login.html", error="Слишком много попыток. Подождите 5 минут.", status_code=429)
         with Session() as db:
             u = db.scalar(select(User).where(User.email == email))
             if not u or not verify_password(password, u.password_hash):
                 limiter.fail(key)
+                ip_limiter.fail(ip)
                 return render(request, "login.html", error="Неверная почта или пароль.", email=email, status_code=400)
             limiter.ok(key)
+            ip_limiter.ok(ip)
             keep = keep_tracking(request)
             request.session.clear()
             request.session.update(keep)
@@ -282,6 +349,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         d = gen_dir(g.id)
         d.mkdir(parents=True, exist_ok=True)
         (d / "input.json").write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+        sf = project.get("survey_full")
+        if isinstance(sf, list) and sf and len(sf) == len(project.get("bands") or []):
+            n_ang = len(project.get("angles") or [])
+            if all(isinstance(row, list) and len(row) == n_ang for row in sf) and n_ang > 0:
+                from ansys_report.project import write_survey_csv
+                write_survey_csv(d / "survey_full.csv", [[float(x) for x in row] for row in sf])
         if structure:
             (d / "structure.json").write_text(json.dumps(structure, ensure_ascii=False), encoding="utf-8")
         if loads_input:
@@ -306,9 +379,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bad = deny_csrf(request, csrf)
         if bad:
             return bad
-        from .tableinput import build_project, table_from_xlsx, survey_from_xlsx
+        from .tableinput import build_project, table_from_xlsx, survey_from_xlsx, paired_full_survey
         from .loadsinput import build_loads_input
         form = {"title": title, "diameter": diameter, "height": height, "table": table, "thicknesses": thicknesses, "rows_are": rows_are, "sheet": sheet, "src": src, **lform, **sform, "s_posted": "1"}
+        paired_full = None
         with Session() as db:
             u = current_user(request, db)
             if not u:
@@ -346,10 +420,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         diameter = form["diameter"] = diameter.strip() or f"{meta['diameter_m']:g}"
                         height = form["height"] = height.strip() or f"{meta['height_m']:g}"
                         form["sheet"] = meta["sheet"]
+                        paired_full = paired_full_survey(raw, meta["sheet"])
                 if not diameter.strip() and not height.strip():
                     got = "файл получен, но лист со съёмкой в нём не найден" if (xlsx is not None and xlsx.filename) else "файл Excel не был передан (выберите его заново)"
                     raise ValueError(f"Диаметр и высота не определены: {got}. Загрузите файл съёмки или впишите диаметр и высоту вручную.")
                 project = build_project(diameter, height, table, thicknesses, rows_are if rows_are in ("gens", "belts") else "gens")
+                if paired_full:
+                    project["survey_full"] = paired_full
                 summary = _preview(project)
                 loads_in = build_loads_input(lform, project)
                 from .structinput import build_structure
@@ -432,11 +509,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw = await xlsx.read(st.max_upload_bytes + 1)
         if len(raw) > st.max_upload_bytes:
             return JSONResponse({"error": "Файл слишком большой."}, status_code=400)
-        from .tableinput import build_project, table_from_xlsx, survey_from_xlsx
+        from .tableinput import build_project, table_from_xlsx, survey_from_xlsx, paired_full_survey
         try:
+            paired_full = None
             try:
                 meta = survey_from_xlsx(raw, sheet)
                 table, dia, hei = meta["table"], f"{meta['diameter_m']:g}", f"{meta['height_m']:g}"
+                paired_full = paired_full_survey(raw, meta["sheet"])
             except ValueError as e:
                 msg = str(e)
                 if msg.startswith("В файле несколько листов со съёмкой:"):          # выбор листа делает страница: по умолчанию «пустой»
@@ -451,6 +530,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             proj = build_project(dia or "30", hei or "18", table, " ".join(["10"] * n_belts), "gens") if n_belts else None
             for b in (proj or {}).get("bands", []):
                 b[1] = ""                                             # толщин в геодезии нет: их вводит пользователь, подставлять нельзя
+            if proj and paired_full:
+                proj["survey_full"] = paired_full
             return JSONResponse({"project": proj, "diameter": dia, "height": hei, "need_dims": not dia, "need_thickness": True})
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=400)
@@ -486,7 +567,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return JSONResponse({"error": str(e)}, status_code=400)
             return JSONResponse({"url": f"/g/{gid}"})
 
-    step_jobs: dict = {}                                           # token -> {"uid", "future", "dir"}
+    _STEP_TOK_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+    def _read_step_state(uid: int, tok: str) -> tuple[Path, dict] | tuple[None, None]:
+        if not _STEP_TOK_RE.match(tok):
+            return None, None
+        d = st.data_dir / "studio" / str(uid) / tok
+        sf = d / "state.json"
+        if not sf.exists():
+            return None, None
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        if data.get("uid") != uid:
+            return None, None
+        return d, data
 
     def _step_struct(body: dict, project: dict):
         from .structinput import build_structure
@@ -506,8 +602,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not u:
                 return JSONResponse({"error": "login"}, status_code=401)
             uid = u.id
-        if any(j["uid"] == uid and not j["future"].done() for j in step_jobs.values()):
-            return JSONResponse({"error": "Предыдущая модель ещё строится. Подождите минуту."}, status_code=429)
+        root = st.data_dir / "studio"
+        user_root = root / str(uid)
+        if user_root.exists():
+            for sf in user_root.glob("*/state.json"):
+                try:
+                    sd = json.loads(sf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if sd.get("state") == "running" and time.time() - float(sd.get("updated") or 0) < 600:
+                    return JSONResponse({"error": "Предыдущая модель ещё строится. Подождите минуту."}, status_code=429)
         try:
             project = body["project"]
             from .tableinput import require_thicknesses
@@ -517,39 +621,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=400)
         import secrets, shutil
-        root = st.data_dir / "studio"
         for old in (root.glob("*/*") if root.exists() else []):                 # чистим то, что старше суток
             if old.is_dir() and time.time() - old.stat().st_mtime > 86400:
                 shutil.rmtree(old, ignore_errors=True)
         tok = secrets.token_urlsafe(12)
         d = root / str(uid) / tok
         d.mkdir(parents=True, exist_ok=True)
-        from .jobs import compute_step
-        step_jobs[tok] = {"uid": uid, "dir": d, "future": app.state.runner.submit_fn(compute_step, str(d), project, structure)}
+        _write_json_atomic(d / "state.json", {"uid": uid, "state": "running", "updated": time.time(), "files": [], "error": ""})
+        from .jobs import compute_step_tracked
+        app.state.runner.submit_fn(compute_step_tracked, str(d), uid, project, structure)
         return JSONResponse({"token": tok})
 
     @app.get("/studio/step/{tok}")
     def studio_step_status(request: Request, tok: str):
         with Session() as db:
             u = current_user(request, db)
-        j = step_jobs.get(tok)
-        if not u or not j or j["uid"] != u.id:
+        if not u:
             return JSONResponse({"error": "not found"}, status_code=404)
-        f = j["future"]
-        if not f.done():
+        d, data = _read_step_state(u.id, tok)
+        if not d or not data:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        state = data.get("state")
+        if state == "running":
             return JSONResponse({"state": "running"})
-        if f.exception():
-            return JSONResponse({"state": "error", "error": f"{type(f.exception()).__name__}: {f.exception()}"[:300]})
-        return JSONResponse({"state": "done", "files": [{"name": n, "mb": round((j["dir"] / n).stat().st_size / 1e6, 1)} for n in f.result()]})
+        if state == "error":
+            return JSONResponse({"state": "error", "error": str(data.get("error") or "")[:300]})
+        files = [n for n in (data.get("files") or []) if Path(n).name == n and (d / n).exists()]
+        return JSONResponse({"state": "done", "files": [{"name": n, "mb": round((d / n).stat().st_size / 1e6, 1)} for n in files]})
 
     @app.get("/studio/step/{tok}/file/{name}")
     def studio_step_file(request: Request, tok: str, name: str):
         with Session() as db:
             u = current_user(request, db)
-        j = step_jobs.get(tok)
-        if not u or not j or j["uid"] != u.id or not j["future"].done() or j["future"].exception() or name not in j["future"].result() or not (j["dir"] / name).exists():
+        if not u:
             return HTMLResponse("Не найдено", status_code=404)
-        return FileResponse(j["dir"] / name, filename=name, media_type="application/step")
+        d, data = _read_step_state(u.id, tok)
+        if not d or not data or data.get("state") != "done" or Path(name).name != name or name not in (data.get("files") or []) or not (d / name).exists():
+            return HTMLResponse("Не найдено", status_code=404)
+        return FileResponse(d / name, filename=name, media_type="application/step")
 
     def _owned(db, request: Request, gid: int):
         u = current_user(request, db)
@@ -755,13 +864,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return RedirectResponse(f"/g/{g.id}", status_code=303)
             if (gen_dir(g.id) / "loads_input.json").exists() and RI.missing(_report_data(g.id)):     # отчёт не собирается без данных заказчика
                 return RedirectResponse(f"/g/{g.id}#report", status_code=303)
-            crm.log(db, "pay_start", user_id=u.id, request=request, commit=False, generation=g.id, mode=mode)
             if mode in ("credit", "free", "unlimited"):         # из пакета, первая бесплатная и безлимитный аккаунт - без платежа
+                res = db.execute(
+                    update(Generation)
+                    .where(Generation.id == g.id, Generation.status == "draft")
+                    .values(status="running", charged=mode)
+                )
+                if res.rowcount != 1:
+                    db.rollback()
+                    return RedirectResponse(f"/g/{g.id}", status_code=303)
                 if mode == "credit":
-                    u.credits = u.credit_count - 1
-                g.charged = mode
-                start_job(db, g)
+                    cres = db.execute(
+                        update(User)
+                        .where(User.id == u.id, User.credits >= 1)
+                        .values(credits=User.credits - 1)
+                    )
+                    if cres.rowcount != 1:
+                        db.rollback()
+                        return RedirectResponse(f"/g/{g.id}", status_code=303)
+                crm.log(db, "pay_start", user_id=u.id, request=request, commit=False, generation=g.id, mode=mode)
+                db.commit()
+                runner.submit(g.id, gen_dir(g.id), g.title)
                 return RedirectResponse(f"/g/{g.id}", status_code=303)
+            crm.log(db, "pay_start", user_id=u.id, request=request, commit=False, generation=g.id, mode=mode)
             p = Payment(user_id=u.id, kind="generation", generation_id=g.id, amount_rub=st.price_generation_rub, provider=st.payment_provider)
             db.add(p)
             db.flush()
@@ -874,7 +999,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def agent_state(gid: int) -> dict:
         f = gen_dir(gid) / "agent" / "status.json"
-        state = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"stage": "idle", "message": ""}
+        try:
+            state = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"stage": "idle", "message": ""}
+        except (OSError, ValueError):
+            state = {"stage": "idle", "message": ""}
         fd = gen_dir(gid) / "agent" / "files"
         state["files"] = sorted(x.name for x in fd.iterdir()) if fd.exists() else []
         return state
@@ -900,12 +1028,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body = await request.json()
         rec = {"stage": str(body.get("stage", ""))[:30], "message": str(body.get("message", ""))[:500], "updated": time.time()}
         prev = agent_state(gid).get("stage")
-        if rec["stage"] != prev:                                      # CRM: только смена этапа помощника
-            with Session() as db:
+        with Session() as db:
+            if rec["stage"] != prev:                                  # CRM: только смена этапа помощника
                 g = db.get(Generation, gid)
                 kind = {"done": "job_done", "error": "job_error"}.get(rec["stage"], "agent")
-                crm.log(db, kind, user_id=g.user_id if g else None, generation=gid, stage=rec["stage"], error=rec["message"] if kind == "job_error" else "")
-        (agent_dir(gid) / "status.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                crm.log(db, kind, user_id=g.user_id if g else None, commit=False, generation=gid, stage=rec["stage"], error=rec["message"] if kind == "job_error" else "")
+            if st.server_calc and rec["stage"] == "error":
+                _refund_generation_credit(db, gid)
+            _write_agent_status(gid, rec, db)
+            db.commit()
         return JSONResponse({"ok": True})
 
     @app.post("/agent/{gid}/upload")
@@ -913,7 +1044,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not agent_ok(gid, t):
             return JSONResponse({"error": "forbidden"}, status_code=403)
         name = Path(file.filename or "file").name
-        if Path(name).suffix.lower() not in {".docx", ".xlsx", ".txt", ".csv", ".json", ".png"}:
+        if Path(name).suffix.lower() not in {".docx", ".xlsx", ".pdf", ".txt", ".csv", ".json", ".png"}:
             return JSONResponse({"error": "тип файла не разрешён"}, status_code=400)
         data = await file.read(100 * 1024 * 1024 + 1)
         if len(data) > 100 * 1024 * 1024:
@@ -937,7 +1068,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f = gen_dir(gid) / "agent" / "status.json"
             if not f.exists():
                 continue
-            a = json.loads(f.read_text(encoding="utf-8"))
+            try:
+                a = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
             if a.get("stage") == "queued" or (a.get("stage") in ("taken", "download", "build", "solve", "upload") and time.time() - a.get("updated", 0) > STALE_S):
                 out.append(gid)
         return out
@@ -947,12 +1081,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Следующий заказ для расчётного сервера: {gid, t} или 204 (очередь пуста)."""
         if not worker_ok(request):
             return JSONResponse({"error": "forbidden"}, status_code=403)
-        with Session() as db:
-            q = queue(db)
-        if not q:
-            return Response(status_code=204)
-        gid = q[0]
-        (agent_dir(gid) / "status.json").write_text(json.dumps({"stage": "taken", "message": "", "updated": time.time()}), encoding="utf-8")
+        with _queue_lock():
+            with Session() as db:
+                q = queue(db)
+                if not q:
+                    return Response(status_code=204)
+                gid = q[0]
+                _write_agent_status(gid, {"stage": "taken", "message": "", "updated": time.time()}, db)
+                db.commit()
         return JSONResponse({"gid": gid, "t": agent_token(gid)})
 
     @app.get("/g/{gid}/agent.json")
@@ -1114,8 +1250,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             p = db.scalar(select(Payment).where(Payment.provider == "yookassa", Payment.provider_id == pid))
             if not p:
                 return JSONResponse({"ok": True})
-            if get_provider("yookassa").verify(pid) == "paid":
+            prov = get_provider("yookassa")
+            verdict = prov.verify(pid)
+            if getattr(prov, "last_method", ""):
+                p.method = prov.last_method
+            if verdict == "paid":
                 _apply_payment(db, p)
+            elif verdict == "canceled" and p.status == "pending":
+                p.status = "canceled"
+                db.commit()
         return JSONResponse({"ok": True})
 
     # --- пакеты генераций ---

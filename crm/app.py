@@ -7,7 +7,9 @@ import hmac
 import io
 import json
 import secrets
+import time
 from pathlib import Path
+from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -25,6 +27,63 @@ from .notify import Notifier
 HERE = Path(__file__).parent
 ACT_KINDS = {"note": "Заметка", "call": "Звонок", "email": "Письмо", "meeting": "Встреча", "message": "Мессенджер"}
 ACT_ICONS = {"site": "🌐", "call": "📞", "email": "✉️", "note": "📝", "meeting": "🤝", "message": "💬", "stage": "➡️", "payment": "💰", "system": "⚙️"}
+_ALLOWED_FILTER_KEYS = ("q", "source", "stage", "kind", "tag", "region", "idle")
+
+
+class _LoginLimiter:
+    """Ограничение неудачных попыток входа в CRM с автоочисткой устаревших записей."""
+    def __init__(self, limit: int = 5, window: float = 300.0, max_keys: int = 2000):
+        self.limit, self.window, self.max_keys, self.fails = limit, window, max_keys, {}
+
+    def _evict(self, ts: float) -> None:
+        if len(self.fails) <= self.max_keys:
+            return
+        for k in [k for k, (_, t) in self.fails.items() if ts - t >= self.window]:
+            self.fails.pop(k, None)
+        if len(self.fails) > self.max_keys:
+            for k, _ in sorted(self.fails.items(), key=lambda kv: kv[1][1])[: len(self.fails) // 2]:
+                self.fails.pop(k, None)
+
+    def blocked(self, key: str) -> bool:
+        n, t = self.fails.get(key, (0, 0.0))
+        if n >= self.limit and time.time() - t < self.window:
+            return True
+        if n >= self.limit:
+            self.fails.pop(key, None)
+        return False
+
+    def fail(self, key: str) -> None:
+        ts = time.time()
+        n, t = self.fails.get(key, (0, 0.0))
+        if ts - t >= self.window:
+            n = 0
+        self.fails[key] = (n + 1, ts)
+        self._evict(ts)
+
+    def ok(self, key: str) -> None:
+        self.fails.pop(key, None)
+
+
+def _parse_filters(raw: str) -> dict:
+    try:
+        obj = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    return {k: str(obj[k]).strip() for k in _ALLOWED_FILTER_KEYS if obj.get(k) not in (None, "") and str(obj[k]).strip()}
+
+
+def _safe_back(request: Request, fallback: str) -> str:
+    ref = (request.headers.get("referer") or "").strip()
+    if not ref:
+        return fallback
+    p = urlparse(ref)
+    if not p.scheme and not p.netloc and p.path.startswith("/") and not p.path.startswith("//"):
+        return p.path + ("?" + p.query if p.query else "")
+    if p.scheme in ("http", "https") and p.netloc == request.url.netloc and p.path.startswith("/"):
+        return p.path + ("?" + p.query if p.query else "")
+    return fallback
 
 
 def hash_password(pw: str) -> str:
@@ -74,6 +133,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     st = settings or Settings()
     engine, Session = make_db(st.db_url)
     notifier = Notifier(st)
+    limiter = _LoginLimiter(limit=5, window=300.0)
+    ip_limiter = _LoginLimiter(limit=20, window=300.0)
     app = FastAPI(title="CRM ANSYS REPORT", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(SessionMiddleware, secret_key=st.secret_key, https_only=st.https_only, same_site="lax", max_age=30 * 86400,
                        session_cookie="crm_session")
@@ -92,6 +153,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db.commit()
 
     # --- вспомогательное ---
+    def _client_ip(request: Request) -> str:
+        if st.trust_proxy:
+            fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            if fwd:
+                return fwd[:64]
+        return (request.client.host if request.client else "-")[:64]
+
     def me(request: Request, db) -> Manager | None:
         mid = request.session.get("mid")
         m = db.get(Manager, mid) if mid else None
@@ -173,10 +241,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def login(request: Request, email: str = Form(""), password: str = Form(""), token: str = Form("", alias="csrf")):
         if not csrf_ok(request, token):
             return HTMLResponse("Сессия устарела. Обновите страницу.", status_code=400)
+        em = email.strip().lower()
+        ip = _client_ip(request)
+        key = f"{ip}|{em}"
+        if limiter.blocked(key) or ip_limiter.blocked(ip):
+            return tpl.TemplateResponse(request, "login.html", {"csrf": csrf(request), "error": "Слишком много попыток. Подождите 5 минут."}, status_code=429)
         with Session() as db:
-            m = db.scalar(select(Manager).where(Manager.email == email.strip().lower()))
+            m = db.scalar(select(Manager).where(Manager.email == em))
             if not m or not m.active or not verify_password(password, m.password_hash):
+                limiter.fail(key)
+                ip_limiter.fail(ip)
                 return tpl.TemplateResponse(request, "login.html", {"csrf": csrf(request), "error": "Неверная почта или пароль"}, status_code=400)
+            limiter.ok(key)
+            ip_limiter.ok(ip)
             request.session.clear()
             request.session["mid"] = m.id
         return RedirectResponse("/", status_code=303)
@@ -260,7 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if stage not in (WON, LOST):
                     d.closed_at = None
             db.commit()
-        return RedirectResponse(request.headers.get("referer") or f"/deals/{did}", status_code=303)
+        return RedirectResponse(_safe_back(request, f"/deals/{did}"), status_code=303)
 
     @app.post("/deal-new")
     def deal_new(request: Request, token: str = Form("", alias="csrf"), contact_id: str = Form(""), title: str = Form("")):
@@ -378,8 +455,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             kind = kind if kind in ACT_KINDS else "note"
             body = text.strip()
             if kind == "email" and send and c.email and body:
-                ok = notifier.email(c.email, subject.strip() or "ANSYS REPORT", body)
-                body = ("Отправлено письмо" if ok else "Письмо НЕ отправлено (почта не настроена)") + (f" «{subject.strip()}»" if subject.strip() else "") + ":\n" + body
+                ok = notifier.email(c.email, subject.strip() or "ANSYS REPORT", body, sync=True)
+                reason = notifier.last_error or "почта не настроена"
+                body = ("Отправлено письмо" if ok else f"Письмо НЕ отправлено ({reason})") + (f" «{subject.strip()}»" if subject.strip() else "") + ":\n" + body
             if body:
                 activity(db, c, d, kind, body, m)
                 c.last_activity = now()
@@ -433,7 +511,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 db.add(Task(title=title.strip()[:300], contact_id=cid, deal_id=d.id if d else None, due=due_dt,
                             assignee_id=int(assignee_id) if assignee_id.isdigit() else m.id, priority="high" if priority == "high" else "normal"))
                 db.commit()
-        return RedirectResponse(request.headers.get("referer") or "/tasks", status_code=303)
+        return RedirectResponse(_safe_back(request, "/tasks"), status_code=303)
 
     @app.post("/tasks/{tid}/done")
     def task_done(request: Request, tid: int, token: str = Form("", alias="csrf")):
@@ -449,7 +527,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if t.done and t.contact_id:
                     activity(db, db.get(Contact, t.contact_id), db.get(Deal, t.deal_id) if t.deal_id else None, "system", f"Задача выполнена: {t.title}", m)
                 db.commit()
-        return RedirectResponse(request.headers.get("referer") or "/tasks", status_code=303)
+        return RedirectResponse(_safe_back(request, "/tasks"), status_code=303)
 
     # --- аналитика ---
     @app.get("/analytics", response_class=HTMLResponse)
@@ -467,27 +545,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def segment_save(request: Request, token: str = Form("", alias="csrf"), name: str = Form(""), filters: str = Form("{}")):
         if not csrf_ok(request, token):
             return HTMLResponse("Сессия устарела", status_code=400)
+        clean = _parse_filters(filters)
         with Session() as db:
             m, r = guard(request, db)
             if r:
                 return r
             if name.strip():
-                db.add(Segment(name=name.strip()[:120], filters=filters))
+                db.add(Segment(name=name.strip()[:120], filters=json.dumps(clean, ensure_ascii=False)))
                 db.commit()
-        return RedirectResponse("/contacts?" + "&".join(f"{k}={v}" for k, v in json.loads(filters or "{}").items() if v), status_code=303)
+        qs = urlencode(clean)
+        return RedirectResponse("/contacts" + (f"?{qs}" if qs else ""), status_code=303)
 
     @app.post("/mail")
     def segment_mail(request: Request, token: str = Form("", alias="csrf"), filters: str = Form("{}"), subject: str = Form(""), body: str = Form("")):
         """Рассылка по текущему фильтру (сегменту): письмо каждому контакту с почтой, запись в историю."""
         if not csrf_ok(request, token):
             return HTMLResponse("Сессия устарела", status_code=400)
+        clean = _parse_filters(filters)
         with Session() as db:
             m, r = guard(request, db, admin=True)
             if r:
                 return r
             n = 0
             if subject.strip() and body.strip():
-                for c in db.scalars(segment_query(json.loads(filters or "{}"))).all():
+                for c in db.scalars(segment_query(clean)).all():
                     if c.email and notifier.email(c.email, subject.strip(), body.strip()):
                         activity(db, c, None, "email", f"Рассылка «{subject.strip()}»", m)
                         n += 1
@@ -564,9 +645,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             m, r = guard(request, db, admin=True)
             if r:
                 return r
-            notifier.telegram("Проверка уведомлений CRM ANSYS REPORT ✅")
-            notifier.email(m.email, "Проверка почты CRM", "Почта CRM настроена верно.")
-            return page(request, "done.html", m, text="Тестовые уведомления отправлены (Telegram и письмо на вашу почту, если настроены).",
-                        back="/settings", tab="settings")
+            tg_ok = notifier.telegram("Проверка уведомлений CRM ANSYS REPORT ✅", sync=True)
+            tg_err = notifier.last_error
+            mail_ok = notifier.email(m.email, "Проверка почты CRM", "Почта CRM настроена верно.", sync=True)
+            mail_err = notifier.last_error
+            parts = [
+                "Telegram: отправлено" if tg_ok else f"Telegram: ошибка ({tg_err or 'не настроен'})",
+                "Почта: отправлено" if mail_ok else f"Почта: ошибка ({mail_err or 'не настроена'})",
+            ]
+            return page(request, "done.html", m, text=" · ".join(parts), back="/settings", tab="settings")
 
     return app

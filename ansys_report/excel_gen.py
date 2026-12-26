@@ -70,7 +70,7 @@ def _sheet(wb, name: str, p: Project, dev: list[list[float]]):
 def _check_sheet(wb, p: Project, names: dict[str, list[list[float]]], n: int):
     t = p.tank
     ws = wb.create_sheet("Проверка")
-    ws["A1"] = f"Отклонение стенки от вертикали (допуск 1/200 высоты) — {t['name']} №{t['tag']}"; ws["A1"].font = BOLD
+    ws["A1"] = f"Отклонение стенки от вертикали (допуск 1/200 высоты) — {t['name']} №{t.get('tag') or ''}"; ws["A1"].font = BOLD
     ws["A2"] = "Шаг пояса, мм"; ws["B2"] = t["belt_height"]; ws["B2"].font = BLUE
     ws["D2"] = "Отклонение пояса k = max |dk − d1| по точкам (d1 — 1-й пояс, база от окрайки днища)"
     hdr = ["Пояс", "Высота, мм", "Допуск 1/200, мм"]
@@ -91,7 +91,7 @@ def _check_sheet(wb, p: Project, names: dict[str, list[list[float]]], n: int):
                 ws.cell(r, cm, "база"); ws.cell(r, cv, "—")
             else:
                 rk = f"'{nm}'!{col}4:{col}{3 + n}"; r1 = f"'{nm}'!{base}4:{base}{3 + n}"
-                ws.cell(r, cm, f"=SUMPRODUCT(MAX(ABS({rk}-{r1})))")
+                ws.cell(r, cm, f"=MAX(INDEX(ABS({rk}-{r1}),0))")
                 ws.cell(r, cv, f'=IF({L(cm)}{r}<=C{r},"в допуске","ПРЕВЫШЕН")')
         for j in range(1, len(hdr) + 1):
             ws.cell(r, j).border = BOX

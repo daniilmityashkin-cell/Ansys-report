@@ -128,3 +128,37 @@ def test_snow_line_load_like_reference(tmp_path):
     m = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
     formulas = ["".join(t.text or "" for t in om.iter(m + "t")) for om in d.element.body.iter(m + "oMath")]
     assert any(f.startswith("Fсн = r∙S2 = 14,25∙16292") and f.endswith("= 11610 Н/м.") for f in formulas)
+
+
+def test_report_edge_cases_16_belts_grouped_b1_b2_and_appendix3(tmp_path):
+    """16 поясов (XVI) и равные толщины 1–2 поясов собираются без IndexError; Приложение 3 — двухуровневая шапка и строки допусков."""
+    data, err = RI.parse({**T001, "hazard_class": "КС-3а"})
+    assert not err
+    rd = RI.report_data(data, LOADS)
+    assert "snow_line_n_m" not in rd["steel"] and "snow_line_n_m" in rd
+    p = load_project(YAML)
+    p.raw["ansys"] = None
+    p.raw["report_data"] = rd
+    p.tank["belts_thickness"] = [16.0, 16.0] + [12.0] * 14
+    p.tank["belt_height"] = 1000
+    p.tank["wall_height"] = 16000
+    p.survey_full = [[float(b + i) for i in range(15)] for b in range(16)]
+    p.survey_empty = [[float(b + i + 1) for i in range(15)] for b in range(16)]
+    p.results = [{"belt": b, "fiber": 100.0, "equivalent": 110.0, "membrane": 80.0} for b in range(1, 17)]
+    path, _ = build_report(p, tmp_path / "b16.docx")
+    d = docx.Document(path)
+    body = "\n".join(x.text for x in d.paragraphs)
+    assert "XVI" in body and "с первого по второй" in body and "пояса стенки резервуара –" not in body
+    assert "Примечание: при расчёте представлены замеры" not in body
+    # динамический γn = 1.2 в формулах для КС-3а
+    m = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+    formulas = ["".join(t.text or "" for t in om.iter(m + "t")) for om in d.element.body.iter(m + "oMath")]
+    assert any("1.05∙1.2" in f and "180,56" in f for f in formulas)
+    # Приложение 3: две последние таблицы, двухуровневая шапка + строки допусков
+    t11, t12 = d.tables[-2], d.tables[-1]
+    assert t11.rows[0].cells[0].text == "№ обр." and "Отклонения стенки" in t11.rows[0].cells[1].text
+    assert "XVI" in t11.rows[1].cells[16].text and "(16000 мм)" in t11.rows[1].cells[16].text
+    assert t11.rows[-2].cells[0].text == "Допуск ±H/200" and t11.rows[-1].cells[0].text == "±(H/200+30)"
+    assert t11.rows[2].cells[1].text != t12.rows[2].cells[1].text
+    assert len(d.tables) <= 9
+

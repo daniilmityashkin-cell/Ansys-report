@@ -83,14 +83,21 @@ def load_project(yaml_path: str | Path) -> Project:
         raise ProjectError(f"{n} поясов × {t['belt_height']} мм ≠ высоте стенки {t['wall_height']} мм")
     s = raw["survey"]
     full_file = s.get("full")
-    full = _load_survey(root / full_file, n, s["points_per_belt"]) if full_file and (root / str(full_file)).exists() else None
+    full_path = root / str(full_file) if full_file else None
+    n_pts = int(s.get("points_per_belt") or 15)
+    if full_path and full_path.exists() and s.get("empty") in (None, "auto"):
+        csv_rows = _read_csv(full_path)
+        if csv_rows:
+            n_pts = len(csv_rows)
+            s["points_per_belt"] = n_pts
+    full = _load_survey(full_path, n, n_pts) if full_path and full_path.exists() else None
     if md is not None and (s.get("empty") in (None, "auto") or not (root / str(s["empty"])).exists()):
         from . import ansys_import as ai
-        empty = ai.survey_from_rings(md, t["diameter"] / 2000, s["points_per_belt"], s.get("start_angle", 85))
+        empty = ai.survey_from_rings(md, t["diameter"] / 2000, n_pts, s.get("start_angle", 85))
         if len(empty) != n:
             raise ProjectError(f"Из Ansys получено колец: {len(empty)}, поясов в модели: {n} (запустите export_model_data.py заново)")
     else:
-        empty = _load_survey(root / s["empty"], n, s["points_per_belt"])
+        empty = _load_survey(root / s["empty"], n, n_pts)
     if full is None:      # замеров «полного» нет — форма как у пустого (без дополнительной деформации)
         full = [row[:] for row in empty]
     rr = raw.setdefault("results", {})

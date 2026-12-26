@@ -75,8 +75,19 @@ def csrf_ok(session: dict, given: str | None) -> bool:
 
 class LoginLimiter:
     """5 неудачных входов с одного адреса/почты - пауза на 5 минут (в памяти процесса)."""
-    def __init__(self, limit: int = 5, window: float = 300.0):
-        self.limit, self.window, self.fails = limit, window, {}
+    def __init__(self, limit: int = 5, window: float = 300.0, max_keys: int = 2000):
+        self.limit, self.window, self.max_keys, self.fails = limit, window, max_keys, {}
+
+    def _evict(self, ts: float) -> None:
+        if len(self.fails) <= self.max_keys:
+            return
+        expired = [k for k, (_, t) in self.fails.items() if ts - t >= self.window]
+        for k in expired:
+            self.fails.pop(k, None)
+        if len(self.fails) > self.max_keys:
+            oldest = sorted(self.fails.items(), key=lambda kv: kv[1][1])[: len(self.fails) // 2]
+            for k, _ in oldest:
+                self.fails.pop(k, None)
 
     def blocked(self, key: str) -> bool:
         n, t = self.fails.get(key, (0, 0.0))
@@ -87,8 +98,12 @@ class LoginLimiter:
         return False
 
     def fail(self, key: str):
-        n, _ = self.fails.get(key, (0, 0.0))
-        self.fails[key] = (n + 1, time.time())
+        ts = time.time()
+        n, t = self.fails.get(key, (0, 0.0))
+        if ts - t >= self.window:
+            n = 0
+        self.fails[key] = (n + 1, ts)
+        self._evict(ts)
 
     def ok(self, key: str):
         self.fails.pop(key, None)

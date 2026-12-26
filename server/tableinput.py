@@ -223,3 +223,39 @@ def survey_from_xlsx(data: bytes, sheet: str | None = None) -> dict:
     table = "\n".join("\t".join(str(int(v)) if float(v).is_integer() else repr(v) for v in row) for row in grid)
     wb.close()
     return {"table": table, "diameter_m": d_mm / 1000, "height_m": levels[-1] / 1000, "n_belts": len(levels), "n_gens": ng, "sheet": ws.title}
+
+
+def paired_full_survey(data: bytes, chosen_sheet: str) -> list[list[float]] | None:
+    """Если выбран лист «... пустой», ищет парный лист «... полный» в той же книге и возвращает [пояс][образующая], мм."""
+    if not chosen_sheet or "пуст" not in chosen_sheet.lower():
+        return None
+    from openpyxl import load_workbook
+
+    def norm(t: str) -> str:
+        return t.strip().lower().replace(" ", "").replace("\u2013", "-").replace("t", "\u0442")
+
+    q_norm = norm(chosen_sheet)
+    prefix = re.sub(r"пуст\w*$", "", q_norm)
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        cands = [ws for ws in wb.worksheets if len(_survey_points(ws)) >= 2]
+        empty_ws = next((ws for ws in cands if norm(ws.title) == q_norm), None)
+        full_ws = next(
+            (ws for ws in cands if "полн" in norm(ws.title) and re.sub(r"полн\w*$", "", norm(ws.title)) == prefix),
+            None,
+        )
+        if empty_ws is None or full_ws is None:
+            return None
+        ep, fp = _survey_points(empty_ws), _survey_points(full_ws)
+        el, fl = sorted(ep), sorted(fp)
+        if len(el) != len(fl):
+            return None
+        ng = len(ep[el[0]])
+        if any(len(fp[lv]) != ng for lv in fl):
+            return None
+        return [[fp[lv][g][1] for g in range(ng)] for lv in fl]
+    finally:
+        wb.close()

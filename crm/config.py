@@ -17,6 +17,7 @@ class Settings:
     secret_key: str = field(default_factory=lambda: _env("CRM_SECRET"))
     api_token: str = field(default_factory=lambda: _env("CRM_API_TOKEN"))          # токен для сайта и форм (заголовок Authorization: Bearer …)
     https_only: bool = field(default_factory=lambda: _env("CRM_HTTPS_ONLY") in ("1", "true", "yes"))
+    trust_proxy: bool = field(default_factory=lambda: _env("CRM_TRUST_PROXY") in ("1", "true", "yes"))
     admin_email: str = field(default_factory=lambda: _env("CRM_ADMIN_EMAIL").lower())   # первый администратор создаётся при старте
     admin_password: str = field(default_factory=lambda: _env("CRM_ADMIN_PASSWORD"))
     site_url: str = field(default_factory=lambda: _env("CRM_SITE_URL", "http://127.0.0.1:8000"))

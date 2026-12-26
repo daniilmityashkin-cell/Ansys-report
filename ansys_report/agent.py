@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import uuid
@@ -14,6 +15,7 @@ from pathlib import Path
 
 WORK = Path(os.environ.get("ANSYS_REPORT_AGENT_DIR") or r"C:\ansys_report_work")
 SKIP_DIAG = {"AR_NODIAG": "1", "AR_NOPAUSE": "1"}
+DEFAULT_BAT_TIMEOUT_S = 7200  # 2 часа на шаг Ansys; 0 — без ограничения
 
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)       # дочерние процессы без окна консоли (заказчик не должен видеть чёрные окна)
@@ -49,11 +51,13 @@ def parse_link(link: str) -> dict:
 class Site:
     def __init__(self, server: str, gid: int, token: str):
         self.base, self.gid, self.t = server, gid, token
+        self._last_status: tuple[str, str] | None = None
 
     def url(self, path: str) -> str:
         return f"{self.base}/agent/{self.gid}/{path}?t={urllib.parse.quote(self.t)}"
 
     def status(self, stage: str, message: str = "") -> None:
+        self._last_status = (stage, message)
         req = urllib.request.Request(self.url("status"), data=json.dumps({"stage": stage, "message": message}).encode("utf-8"),
                                      headers={"Content-Type": "application/json"}, method="POST")
         try:
@@ -75,6 +79,55 @@ class Site:
         urllib.request.urlopen(req, timeout=600).read()
 
 
+class _Heartbeat:
+    """Периодически переотправляет текущий этап на сайт, чтобы длинный живой расчёт не считался зависшим."""
+    def __init__(self, site: Site, interval: float | None = None):
+        self.site = site
+        if interval is None:
+            raw = os.environ.get("AR_HEARTBEAT_S", "60").strip()
+            try:
+                interval = float(raw)
+            except ValueError:
+                interval = 60.0
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self):
+        if self.interval > 0:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="agent-heartbeat")
+            self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop.wait(self.interval):
+            last = getattr(self.site, "_last_status", None)
+            if last and last[0] not in ("done", "error", ""):
+                self.site.status(last[0], last[1])
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+
+def _check_report_quality(docx_files: list[Path]) -> None:
+    """Не отправляем заказчику отчёт с заглушками отсутствующих рисунков (кроме явного AR_ALLOW_MISSING_FIGS=1)."""
+    if os.environ.get("AR_ALLOW_MISSING_FIGS") == "1":
+        return
+    import re
+    import docx
+    missing: list[str] = []
+    for path in docx_files:
+        d = docx.Document(str(path))
+        for par in d.paragraphs:
+            if "[Рисунок не найден:" in par.text:
+                m = re.search(r"\[Рисунок не найден:\s*([^\]—]+)", par.text)
+                missing.append(m.group(1).strip() if m else path.name)
+    if missing:
+        raise RuntimeError("В отчёте отсутствуют рисунки Ansys: " + ", ".join(missing[:6]))
+
+
 def _ideal_cache(ideal_pkg: Path) -> Path:
     """Файл кэша результата идеального РВС: хэш всех файлов пакета ideal и скриптов Mechanical (меняются вход или код - считаем заново)."""
     import hashlib
@@ -90,9 +143,22 @@ def _ideal_cache(ideal_pkg: Path) -> Path:
     return WORK / "ideal_cache" / (h.hexdigest()[:32] + ".json")
 
 
-def _run_bat(bat: Path, env_extra: dict) -> int:
+def _run_bat(bat: Path, env_extra: dict, timeout: int | None = None) -> int:
     env = dict(os.environ, **env_extra)
-    return subprocess.call(["cmd", "/c", str(bat)], cwd=str(bat.parent), env=env, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+    if timeout is None:
+        raw = os.environ.get("AR_BAT_TIMEOUT_S", str(DEFAULT_BAT_TIMEOUT_S)).strip()
+        timeout = int(raw) if raw.isdigit() and int(raw) > 0 else None
+    try:
+        return subprocess.call(
+            ["cmd", "/c", str(bat)],
+            cwd=str(bat.parent),
+            env=env,
+            creationflags=NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"{bat.name} превысил таймаут ({timeout} с) и был остановлен") from e
 
 
 def run(link: str) -> int:
@@ -172,58 +238,67 @@ def _run(info: dict, site: "Site") -> int:
         pkg = WORK / f"pkg_{info['gid']}"
         shutil.rmtree(pkg, ignore_errors=True)                # без файлов прошлого пакета (dents.json, beams.json другого резервуара)
         pkg.mkdir(parents=True, exist_ok=True)
-        timing.mark("Агент: скачивание пакета")
-        say("Скачиваю модель…")
-        site.status("download")
-        zpath = WORK / f"pkg_{info['gid']}.zip"
-        site.download(zpath)
-        with zipfile.ZipFile(zpath) as z:
-            z.extractall(pkg)
-        ideal = pkg / "ideal"
-        cached = _ideal_cache(ideal) if (ideal / "Open_in_Ansys.bat").exists() else None
-        if cached is not None and cached.exists():          # тот же идеальный РВС уже считали (те же входные данные и скрипты)
-            say("Идеальный РВС: беру готовый результат (входные данные не менялись)…")
-            timing.mark("Агент: идеальный РВС из кэша")
-            shutil.rmtree(WORK / "ideal", ignore_errors=True)
-            (WORK / "ideal").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cached, WORK / "ideal" / "ideal.json")
-        elif cached is not None:                             # сначала идеальный РВС (без отклонений): результаты нужны для выводов отчёта
-            say("Строю и считаю идеальный РВС (без отклонений)…")
-            site.status("build", "Идеальный РВС: модель")
-            env_i = dict(env, AR_WORK=str(WORK / "ideal"), AR_TIMING_TAG="идеальный")
-            timing.mark("Агент: запуск Open_in_Ansys (идеальный)")
-            if _run_bat(ideal / "Open_in_Ansys.bat", env_i) == 0:
-                site.status("solve", "Идеальный РВС: расчёт")
-                timing.mark("Агент: запуск Make_ideal")
-                _run_bat(ideal / "Make_ideal.bat", env_i)
-                res = WORK / "ideal" / "ideal.json"
-                if res.exists():
-                    cached.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(res, cached)
-        say("Строю модель в Ansys (несколько минут)…")
-        site.status("build", "Фактическая форма")
-        env = dict(env, AR_TIMING_TAG="модель")
-        timing.mark("Агент: запуск Open_in_Ansys (модель)")
-        rc = _run_bat(pkg / "Open_in_Ansys.bat", env)
-        if rc != 0:
-            raise RuntimeError(f"Open_in_Ansys.bat завершился с кодом {rc}")
-        say("Считаю и собираю отчёт (до 40 минут)…")
-        site.status("solve")
-        timing.mark("Агент: запуск Make_report")
-        rc = _run_bat(pkg / "Make_report.bat", env)
-        timing.mark("Агент: загрузка отчёта на сайт")
-        out = WORK / "model" / "report"
-        files = [f for pattern in ("*.docx", "*.xlsx") for f in out.rglob(pattern)]
-        if not files:
-            raise RuntimeError("отчёт не сформирован (смотрите журналы в C:\\ansys_report_work\\model\\out)")
-        site.status("upload")
-        for f in files:
-            site.upload(f)
+        with _Heartbeat(site):
+            timing.mark("Агент: скачивание пакета")
+            say("Скачиваю модель…")
+            site.status("download")
+            zpath = WORK / f"pkg_{info['gid']}.zip"
+            site.download(zpath)
+            with zipfile.ZipFile(zpath) as z:
+                z.extractall(pkg)
+            ideal = pkg / "ideal"
+            cached = _ideal_cache(ideal) if (ideal / "Open_in_Ansys.bat").exists() else None
+            if cached is not None and cached.exists():          # тот же идеальный РВС уже считали (те же входные данные и скрипты)
+                say("Идеальный РВС: беру готовый результат (входные данные не менялись)…")
+                timing.mark("Агент: идеальный РВС из кэша")
+                shutil.rmtree(WORK / "ideal", ignore_errors=True)
+                (WORK / "ideal").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached, WORK / "ideal" / "ideal.json")
+            elif cached is not None:                             # сначала идеальный РВС (без отклонений): результаты нужны для выводов отчёта
+                say("Строю и считаю идеальный РВС (без отклонений)…")
+                site.status("build", "Идеальный РВС: модель")
+                env_i = dict(env, AR_WORK=str(WORK / "ideal"), AR_TIMING_TAG="идеальный")
+                timing.mark("Агент: запуск Open_in_Ansys (идеальный)")
+                if _run_bat(ideal / "Open_in_Ansys.bat", env_i) == 0:
+                    site.status("solve", "Идеальный РВС: расчёт")
+                    timing.mark("Агент: запуск Make_ideal")
+                    _run_bat(ideal / "Make_ideal.bat", env_i)
+                    res = WORK / "ideal" / "ideal.json"
+                    if res.exists():
+                        cached.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(res, cached)
+            say("Строю модель в Ansys (несколько минут)…")
+            site.status("build", "Фактическая форма")
+            env = dict(env, AR_TIMING_TAG="модель")
+            timing.mark("Агент: запуск Open_in_Ansys (модель)")
+            rc = _run_bat(pkg / "Open_in_Ansys.bat", env)
+            if rc != 0:
+                raise RuntimeError(f"Open_in_Ansys.bat завершился с кодом {rc}")
+            out = WORK / "model" / "report"
+            shutil.rmtree(out, ignore_errors=True)              # без старых файлов прошлого заказа при сбое Make_report.bat
+            say("Считаю и собираю отчёт (до 40 минут)…")
+            site.status("solve")
+            timing.mark("Агент: запуск Make_report")
+            rc = _run_bat(pkg / "Make_report.bat", env)
+            if rc != 0:
+                raise RuntimeError(f"Make_report.bat завершился с кодом {rc}")
+            timing.mark("Агент: загрузка отчёта на сайт")
+            docx_files = sorted(out.rglob("*.docx")) if out.exists() else []
+            if not docx_files:
+                raise RuntimeError("отчёт Word (.docx) не сформирован (смотрите журналы в C:\\ansys_report_work\\model\\out)")
+            _check_report_quality(docx_files)
+            from .word_gen import update_toc_and_export_pdf
+            for df in docx_files:
+                update_toc_and_export_pdf(df)
+            files = [f for pattern in ("*.docx", "*.xlsx", "*.pdf") for f in sorted(out.rglob(pattern))]
+            site.status("upload")
+            for f in files:
+                site.upload(f)
         site.status("done", "Отчёт сформирован")
         say("Готово: отчёт отправлен на сайт.")
         timing.mark("Агент: diag-logs")
         diag = Path(home) / "diag.bat"
-        if diag.exists() and (Path(home) / ".git").exists():       # рабочая копия разработчика: логи и отчёт уходят в ветку diag-logs
+        if os.environ.get("AR_AUTO_DIAG") == "1" and diag.exists() and (Path(home) / ".git").exists():
             _run_bat(diag, {"AR_NOPAUSE": "1"})
         timing.mark("конец")
         return 0
@@ -251,30 +326,39 @@ def worker(server: str, token: str, interval: float = 15.0, once: bool = False, 
     say(f"Расчётный сервер: очередь {server}")
     done = 0
     while True:
-        try:
-            job = next_job(server, token)
-        except Exception as e:      # noqa: BLE001  (сайт недоступен - ждём)
-            say(f"(очередь недоступна: {e})")
-            job = None
-        if job:
-            say(f"Заказ №{job['gid']}: начинаю расчёт")
-            lock = _take_lock()
-            if lock is None:
-                say("Рабочая папка занята другим расчётом - жду")
-            else:
-                try:
-                    run_job({"server": server, "gid": int(job["gid"]), "token": job["t"]}, Site(server, int(job["gid"]), job["t"]))
-                    done += 1
-                finally:
-                    try:
-                        lock.unlink()
-                    except OSError:
-                        pass
+        lock = _take_lock()
+        if lock is None:
+            say("Рабочая папка занята другим расчётом - жду")
             if once:
                 return done
+            time.sleep(interval)
             continue
+        job = None
+        try:
+            try:
+                job = next_job(server, token)
+            except Exception as e:      # noqa: BLE001  (сайт недоступен - ждём)
+                say(f"(очередь недоступна: {e})")
+                job = None
+            if job:
+                gid = int(job["gid"])
+                say(f"Заказ №{gid}: начинаю расчёт")
+                site = Site(server, gid, job["t"])
+                try:
+                    run_job({"server": server, "gid": gid, "token": job["t"]}, site)
+                except Exception as e:  # noqa: BLE001
+                    site.status("error", str(e)[:400])
+                    say(f"Ошибка: {e}")
+                done += 1
+        finally:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
         if once:
             return done
+        if job:
+            continue
         time.sleep(interval)
 
 

@@ -92,10 +92,12 @@ set "ANSYS_REPORT_AXIS={axis}"
 set "ANSYS_REPORT_MESH_MM={mesh_mm:g}"
 echo Starting Workbench, please wait a few minutes...
 "%WB%" -R "%WORK%\\build_model.wbjn"
+set "RC=%ERRORLEVEL%"
 echo.
 echo Project: %WORK%\\Tank_model.wbpj
 echo Logs: %WORK%\\out\\log_build.txt and log_loads.txt
 if not defined AR_NOPAUSE pause
+exit /b %RC%
 '''
 
 
@@ -125,10 +127,12 @@ if defined EXE (
 ) else (
   python -m ansys_report report-from-ansys "%WORK%\\Tank_model.wbpj" --anketa "%SRC%anketa.json" --loads "%SRC%loads_data.py" %IDEALARG% -o "%OUT%"
 )
+set "RC=%ERRORLEVEL%"
 echo.
 echo Report folder: %OUT%
-if not defined AR_NODIAG if defined ANSYS_REPORT_HOME if exist "%ANSYS_REPORT_HOME%\\diag.bat" call "%ANSYS_REPORT_HOME%\\diag.bat"
+if "%RC%"=="0" if not defined AR_NODIAG if defined ANSYS_REPORT_HOME if exist "%ANSYS_REPORT_HOME%\\diag.bat" call "%ANSYS_REPORT_HOME%\\diag.bat"
 if not defined AR_NOPAUSE pause
+exit /b %RC%
 '''
 
 
@@ -142,7 +146,9 @@ if not defined ANSYS_REPORT_HOME if exist "%USERPROFILE%\\Ansys-report\\ansys_re
 if not defined ANSYS_REPORT_HOME if exist "C:\\Ansys-report\\ansys_report" set "ANSYS_REPORT_HOME=C:\\Ansys-report"
 if defined ANSYS_REPORT_HOME set "PYTHONPATH=%ANSYS_REPORT_HOME%;%PYTHONPATH%"
 python -m ansys_report extract-ideal "%WORK%\\Tank_model.wbpj" --loads "%SRC%loads_data.py" -o "%WORK%\\ideal.json"
+set "RC=%ERRORLEVEL%"
 if not defined AR_NOPAUSE pause
+exit /b %RC%
 '''
 
 

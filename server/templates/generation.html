@@ -34,7 +34,7 @@
 <div id="agentfiles"></div></div>
 <script>(function(){var gid={{ g.id }},order=["queued","taken","download","build","solve","upload","done"],timer=null;
 var names={queued:"В очереди на расчёт",taken:"Расчётный сервер взял заказ",download:"Готовим модель…",build:"Строим модель и сетку в Ansys…",solve:"Считаем и собираем отчёт…",upload:"Загружаем отчёт…",done:"Отчёт готов",error:"Расчёт не удался"};
-function lab(n){var l=n.toLowerCase();if(l.slice(-5)==".docx")return "Технический отчёт (Word)";if(l.slice(-5)==".xlsx")return "Таблицы (Excel)";return n}
+function lab(n){var l=n.toLowerCase();if(l.slice(-5)==".docx")return "Технический отчёт (Word)";if(l.slice(-4)==".pdf")return "Технический отчёт (PDF)";if(l.slice(-5)==".xlsx")return "Таблицы (Excel)";return n}
 function tick(){fetch("/g/"+gid+"/agent.json").then(function(r){return r.json()}).then(function(a){var s=a.stage||"queued";
  document.getElementById("calcstage").textContent=names[s]||"Готовим расчёт…";
  var m=document.getElementById("calcmsg");
@@ -45,7 +45,7 @@ function tick(){fetch("/g/"+gid+"/agent.json").then(function(r){return r.json()}
  document.getElementById("calcspin").style.display=(s=="done"||s=="error")?"none":"";
  var k=order.indexOf(s==="taken"?"download":s==="upload"?"solve":s);
  document.querySelectorAll("#calcsteps li").forEach(function(li){var i=order.indexOf(li.dataset.s);li.className=i<k||s=="done"?"ok":(i==k?"on":"")});
- document.getElementById("agentfiles").innerHTML=(a.files||[]).filter(function(n){return /\.(docx|xlsx)$/i.test(n)}).map(function(n){return '<p><a class="btn" href="/g/'+gid+'/agent-files/'+encodeURIComponent(n)+'">'+lab(n)+'</a></p>'}).join("");
+ document.getElementById("agentfiles").innerHTML=(a.files||[]).filter(function(n){return /\.(docx|xlsx|pdf)$/i.test(n)}).map(function(n){return '<p><a class="btn" href="/g/'+gid+'/agent-files/'+encodeURIComponent(n)+'">'+lab(n)+'</a></p>'}).join("");
  if(s=="done"||s=="error"){clearInterval(timer)}}).catch(function(){});}
 tick();timer=setInterval(tick,5000);})();</script>
 {% elif g.status == 'done' %}<div class="card" id="agent"><h2>Технический отчёт: расчёт в Ansys на вашем компьютере</h2>

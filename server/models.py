@@ -1,6 +1,6 @@
 from __future__ import annotations
 import datetime as dt
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -50,6 +50,8 @@ class Generation(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     data_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)   # отпечаток замеров (одни и те же данные на разных аккаунтах)
     charged: Mapped[str | None] = mapped_column(String(10), nullable=True)                # как оплачена: credit | free | payment | refunded
+    agent_stage: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+    agent_updated: Mapped[float | None] = mapped_column(Float, nullable=True)
     user: Mapped[User] = relationship(back_populates="generations")
 
 

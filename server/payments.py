@@ -82,15 +82,25 @@ def get_provider(name: str) -> PaymentProvider:
 def settle(db, payment: Payment) -> bool:
     """Помечает платёж оплаченным (один раз) и применяет результат: оплата генерации или зачисление пакета генераций.
     Возвращает True, если оплата применена сейчас (повторные вызовы безопасны - платёж не засчитается дважды)."""
-    if payment.status == "paid":
+    from sqlalchemy import func, update
+    res = db.execute(
+        update(Payment)
+        .where(Payment.id == payment.id, Payment.status != "paid")
+        .values(status="paid", paid_at=now())
+    )
+    if res.rowcount != 1:
         return False
-    payment.status = "paid"
-    payment.paid_at = now()
+    db.refresh(payment)
     if payment.kind == "generation" and payment.generation_id:
-        g = db.get(Generation, payment.generation_id)
-        if g and g.status == "draft":
-            g.status = "paid"
+        db.execute(
+            update(Generation)
+            .where(Generation.id == payment.generation_id, Generation.status == "draft")
+            .values(status="paid", charged="payment")
+        )
     elif payment.kind == "pack":
-        u = db.get(User, payment.user_id)
-        u.credits = (u.credits or 0) + (payment.qty or 0)
+        db.execute(
+            update(User)
+            .where(User.id == payment.user_id)
+            .values(credits=func.coalesce(User.credits, 0) + (payment.qty or 0))
+        )
     return True

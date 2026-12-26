@@ -108,6 +108,22 @@ _JOURNAL_TMARK = r'''def tmark(label):
 '''
 
 
+def _kill_process_tree(proc) -> None:
+    """Останавливает Workbench и дочерние процессы (Mechanical/MAPDL)."""
+    import subprocess
+    if os.name == "nt":
+        try:
+            subprocess.call(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception:      # noqa: BLE001
+            pass
+    try:
+        proc.kill()
+    except Exception:          # noqa: BLE001
+        pass
+
+
 def extract_via_workbench(project: Path, out: Path, log, ver: int, install: Path, mechdb: Path,
                           scripts: list[str] | None = None, extra_files: dict | None = None, extra_env: dict | None = None,
                           save_as: Path | None = None) -> None:
@@ -173,6 +189,8 @@ def extract_via_workbench(project: Path, out: Path, log, ver: int, install: Path
         from . import timing
         timing.mark("WB выгрузка: запуск Workbench")
         runlog = out / "wb_run.log"
+        raw_max = os.environ.get("AR_WB_TIMEOUT_S", "7200").strip()
+        max_s = int(raw_max) if raw_max.isdigit() else 7200
         with open(runlog, "w", encoding="utf-8", errors="replace") as lf:
             proc = subprocess.Popen([str(exe), "-B", "-R", str(journal)], stdout=lf, stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             started = time.time()
@@ -181,7 +199,11 @@ def extract_via_workbench(project: Path, out: Path, log, ver: int, install: Path
                     proc.wait(timeout=45)
                     break
                 except subprocess.TimeoutExpired:
-                    mins = int((time.time() - started) // 60)
+                    elapsed = time.time() - started
+                    if max_s > 0 and elapsed > max_s:
+                        _kill_process_tree(proc)
+                        raise ConnectError(f"Workbench не завершился за {max_s // 60} мин и был остановлен")
+                    mins = int(elapsed // 60)
                     seen = ""
                     if status.exists():
                         last = [l for l in status.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
@@ -576,7 +598,7 @@ def make_project_folder(data_dir: str | Path, anketa: dict | None = None, settin
         if f.exists():
             shutil.copy2(f, img / f.name)
     text = TEMPLATE_YAML.read_text(encoding="utf-8")
-    values = {"elongation_pct": 21, "roof_radius": 0}       # запасные значения полей, без которых расчёт невозможен
+    values = {"elongation_pct": 21, "roof_radius": 0, "points_per_belt": 15}       # запасные значения полей, без которых расчёт невозможен
     values.update({k: v for k, v in (anketa or {}).items() if str(v).strip() != ""})
     values.update(_blocks(d, settings or ModelSettings()))
     raw_keys = {"report_data", "results_block", "images_block"}            # вставляются как есть (YAML/JSON), остальное - внутри "…"

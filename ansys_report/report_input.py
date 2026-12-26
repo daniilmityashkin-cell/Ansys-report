@@ -104,7 +104,7 @@ def report_data(data: dict, loads_input: dict | None = None) -> dict:
     n = lambda k: _num(data[k]) if str(data.get(k, "")).strip() else None
     return {
         "steel": {"name": data.get("steel_name", ""), "standard": data.get("steel_standard", ""), "density": n("steel_density"),
-                  "young_modulus_mpa": n("steel_e_mpa"), "poisson": n("steel_poisson"), "snow_line_n_m": n("snow_line_n_m"), "ultimate_mpa": n("steel_ultimate_mpa"),
+                  "young_modulus_mpa": n("steel_e_mpa"), "poisson": n("steel_poisson"), "ultimate_mpa": n("steel_ultimate_mpa"),
                   "yield_mpa": n("steel_yield_mpa"), "elongation_pct": n("elongation_pct"), "thickness_range": data.get("steel_thickness_range", "")},
         "roof_mass_kg": n("roof_mass_kg"), "roof_equipment_kg": _nums(data.get("roof_equipment_kg")), "psi": n("psi"), "roof_gf": n("roof_gf"),
         "load_factor": n("load_factor"), "overp_gf": n("overp_gf"), "roof_ins_kg": n("roof_ins_kg"), "wall_ins_kg": n("wall_ins_kg"),

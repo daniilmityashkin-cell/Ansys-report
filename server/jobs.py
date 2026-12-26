@@ -54,11 +54,17 @@ def _ansys_pack(gen: Path, project: dict, belts_dir: Path, dest: Path, title: st
         return None
     from ansys_report.loads.launcher import write_open_package
     anketa = {"tag": title, "tank_name": title, "steel_yield_mpa": json.loads(lp.read_text(encoding="utf-8")).get("ryn_mpa", "")}
+    if project.get("angles"):
+        anketa["points_per_belt"] = len(project["angles"])
     rp = gen / "report_input.json"
     if rp.exists():                                                # данные для отчёта от заказчика: реквизиты, сталь, нагрузки таблицы 1 и раздела 4
         from ansys_report import report_input as RI
         anketa.update({k: v for k, v in RI.anketa(json.loads(rp.read_text(encoding="utf-8")), json.loads(lp.read_text(encoding="utf-8"))).items() if str(v).strip()})
     md = write_open_package(dest, step, zones, loads_data, anketa=anketa, parts=parts)
+    sf = gen / "survey_full.csv"
+    if sf.exists():
+        import shutil
+        shutil.copy2(sf, md / "survey_full.csv")
     try:                                                           # вмятины: зоны сгущения сетки в Ansys (сфера влияния 100 мм)
         dz = gcheck.dent_zones(project)
         if dz:
@@ -132,6 +138,27 @@ def compute_step(out_dir: str, project: dict, structure: dict | None) -> list[st
     build_full_step(bm["step"], out / "Модель целиком.step", struct, parts_dir=out)
     names += ["Днище и окрайка.step", "Крыша.step", "Модель целиком.step"]
     shutil.rmtree(tmp, ignore_errors=True)
+    return names
+
+
+def _write_state_atomic(path: Path, data: dict) -> None:
+    import os
+    import threading
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def compute_step_tracked(out_dir: str, uid: int, project: dict, structure: dict | None) -> list[str]:
+    """Обёртка над compute_step с записью состояния в state.json (безопасно для нескольких процессов uvicorn)."""
+    import time
+    state_file = Path(out_dir) / "state.json"
+    try:
+        names = compute_step(out_dir, project, structure)
+    except Exception as e:
+        _write_state_atomic(state_file, {"uid": uid, "state": "error", "updated": time.time(), "files": [], "error": f"{type(e).__name__}: {e}"[:300]})
+        raise
+    _write_state_atomic(state_file, {"uid": uid, "state": "done", "updated": time.time(), "files": names, "error": ""})
     return names
 
 
