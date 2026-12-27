@@ -15,7 +15,7 @@ from .models import Payment, User, Generation, now
 class PaymentProvider:
     name = "base"
 
-    def create(self, payment: Payment, return_url: str, description: str) -> str:
+    def create(self, payment: Payment, return_url: str, description: str, customer_email: str = "") -> str:
         """Создаёт платёж у провайдера, записывает provider_id, возвращает адрес для перехода пользователя."""
         raise NotImplementedError
 
@@ -28,7 +28,7 @@ class FakeProvider(PaymentProvider):
     """Только для разработки: страница «оплатить» на нашем же сайте, деньги не списываются."""
     name = "fake"
 
-    def create(self, payment, return_url, description):
+    def create(self, payment, return_url, description, customer_email: str = ""):
         payment.provider_id = f"fake-{payment.id}"
         return f"/pay/fake/{payment.id}"
 
@@ -37,14 +37,19 @@ class FakeProvider(PaymentProvider):
 
 
 class YooKassaProvider(PaymentProvider):
-    """ЮKassa (API v3). НЕ ПРОВЕРЕНО на реальном магазине: нужны ASR_YOOKASSA_SHOP_ID и ASR_YOOKASSA_SECRET.
-    Для ООО по 54-ФЗ в запрос нужно добавить данные чека (receipt) - заполнить после настройки кассы."""
+    """ЮKassa (API v3). Нужны ASR_YOOKASSA_SHOP_ID и ASR_YOOKASSA_SECRET.
+    Для ИП/ООО по 54-ФЗ включите ASR_YOOKASSA_RECEIPT=1 (при необходимости ASR_YOOKASSA_VAT_CODE=1..6, ASR_YOOKASSA_TAX_SYSTEM=1..6)."""
     name = "yookassa"
     API = "https://api.yookassa.ru/v3/payments"
 
     def __init__(self):
         self.shop = os.environ.get("ASR_YOOKASSA_SHOP_ID", "")
         self.secret = os.environ.get("ASR_YOOKASSA_SECRET", "")
+        self.send_receipt = os.environ.get("ASR_YOOKASSA_RECEIPT", "").strip().lower() in ("1", "true", "yes", "on")
+        vat_raw = os.environ.get("ASR_YOOKASSA_VAT_CODE", "1").strip()
+        self.vat_code = int(vat_raw) if vat_raw.isdigit() else 1
+        tax_raw = os.environ.get("ASR_YOOKASSA_TAX_SYSTEM", "").strip()
+        self.tax_system_code = int(tax_raw) if tax_raw.isdigit() else None
         if not (self.shop and self.secret):
             raise RuntimeError("Не заданы ASR_YOOKASSA_SHOP_ID и ASR_YOOKASSA_SECRET")
 
@@ -52,10 +57,31 @@ class YooKassaProvider(PaymentProvider):
         import httpx
         return httpx.Client(auth=(self.shop, self.secret), timeout=20)
 
-    def create(self, payment, return_url, description):
+    def _receipt(self, payment: Payment, description: str, customer_email: str) -> dict | None:
+        if not (self.send_receipt and customer_email):
+            return None
+        rec: dict = {
+            "customer": {"email": customer_email.strip()[:254]},
+            "items": [{
+                "description": description[:128],
+                "quantity": "1.00",
+                "amount": {"value": f"{payment.amount_rub}.00", "currency": "RUB"},
+                "vat_code": self.vat_code,
+                "payment_mode": "full_prepayment",
+                "payment_subject": "service",
+            }],
+        }
+        if self.tax_system_code:
+            rec["tax_system_code"] = self.tax_system_code
+        return rec
+
+    def create(self, payment, return_url, description, customer_email: str = ""):
         body = {"amount": {"value": f"{payment.amount_rub}.00", "currency": "RUB"}, "capture": True,
                 "confirmation": {"type": "redirect", "return_url": return_url}, "description": description[:128],
                 "metadata": {"payment_id": str(payment.id)}}
+        receipt = self._receipt(payment, description, customer_email)
+        if receipt:
+            body["receipt"] = receipt
         with self._client() as c:
             r = c.post(self.API, json=body, headers={"Idempotence-Key": f"asr-{payment.id}-{uuid.uuid4().hex[:8]}"})
             r.raise_for_status()

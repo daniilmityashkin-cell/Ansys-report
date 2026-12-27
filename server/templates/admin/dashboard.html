@@ -29,6 +29,7 @@
 <div class="card"><h2>Хранилище и очистка</h2>
 {% if cleaned %}<p style="color:var(--ok);margin:0 0 10px">Очистка выполнена: удалено папок {{ removed }}, освобождено {{ cleaned }} МБ.</p>{% endif %}
 {% if open_invoices %}<p style="margin:0 0 10px">Новых запросов счетов (B2B): <b>{{ open_invoices }}</b> · <a href="/admin/invoices?s=new">открыть</a></p>{% endif %}
+{% if queue_counts.queued or queue_counts.active or queue_counts.error or queue_counts.stale %}<p style="margin:0 0 10px">Очередь Ansys: в очереди <b>{{ queue_counts.queued }}</b>, в работе <b>{{ queue_counts.active }}</b>{% if queue_counts.stale %}, зависших <b>{{ queue_counts.stale }}</b>{% endif %}{% if queue_counts.error %}, ошибок <b style="color:var(--bad)">{{ queue_counts.error }}</b>{% endif %} · <a href="/admin/queue">открыть</a></p>{% endif %}
 <div class="kv" style="margin-bottom:12px">
 <span>Заказы (generations)</span><span>{{ '%.1f'|format(disk.generations_bytes / 1048576) }} МБ</span>
 <span>Временные сборки студии</span><span>{{ '%.1f'|format(disk.studio_bytes / 1048576) }} МБ</span>

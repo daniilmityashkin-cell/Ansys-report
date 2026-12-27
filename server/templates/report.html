@@ -1,5 +1,30 @@
-{% extends "base.html" %}{% block body %}
-<h1>Технический отчёт</h1><p class="sub">{{ g.title }}</p>
-{% if g.status != 'done' %}<div class="card"><p>Технический отчёт входит в оплаченную генерацию. Оплатите генерацию — и отчёт появится здесь.</p><p><a class="btn" href="/g/{{ g.id }}">К генерации</a></p></div>
-{% else %}<div class="card"><p>Генерация оплачена. Расчёт нагрузок и вмятин и сборка технического отчёта (прочность, устойчивость, выводы по ГОСТ Р 58622-2019) — в разработке; отчёт появится здесь автоматически.</p></div>{% endif %}
+{% extends "base.html" %}{% block title %}Технический отчёт — {{ g.title }}{% endblock %}{% block body %}
+<h1>Технический отчёт</h1><p class="sub">Заказ №{{ g.id }} · {{ g.title }}</p>
+{% if g.status != 'done' %}
+<div class="card"><p>Технический отчёт входит в оплаченную генерацию. Оплатите генерацию — и отчёт появится здесь.</p><p><a class="btn" href="/g/{{ g.id }}">К генерации</a></p></div>
+{% else %}
+<div class="card">
+{% if report_files %}
+<h2>Готовые файлы отчёта</h2>
+<p class="muted">Расчёт в Ansys завершён. Скачайте нужный формат:</p>
+<p style="display:flex;gap:10px;flex-wrap:wrap">{% for fn, lbl in report_files %}<a class="btn" href="/g/{{ g.id }}/agent-files/{{ fn|urlencode }}">{{ lbl }}</a>{% endfor %}</p>
+{% elif agent and agent.stage == 'error' %}
+<h2>Расчёт не завершился</h2>
+<div class="err">{{ agent.message or 'Произошла ошибка на расчётном сервере.' }}</div>
+<p class="muted">Мы уже получили уведомление об ошибке. Если генерация была оплачена, она возвращена на баланс аккаунта.</p>
+{% elif agent and agent.stage in ('queued', 'taken', 'download', 'build', 'solve', 'upload') %}
+<h2>Расчёт выполняется</h2>
+<p>{{ {'queued':'Заказ в очереди на расчёт в Ansys.','taken':'Расчётный сервер взял заказ в работу.','download':'Подготовка расчётной модели…','build':'Построение модели и сетки в Ansys…','solve':'Выполнение расчёта и сборка отчёта…','upload':'Загрузка готового отчёта…'}.get(agent.stage, 'Идёт расчёт…') }}{% if agent.message %} ({{ agent.message }}){% endif %}</p>
+<p class="muted">Следить за ходом расчёта можно на странице заказа — она обновляется автоматически.</p>
+{% elif has_ansys_pkg %}
+<h2>Модель готова к расчёту</h2>
+<p class="muted">Пакет для Ansys сформирован. Откройте страницу заказа, чтобы запустить расчёт или скачать архив.</p>
+{% else %}
+<h2>Отчёт по геометрии</h2>
+<p class="muted">В этом заказе нагрузки не задавались, поэтому выполнен только анализ геометрии и отклонений стенки. Чтобы получить полный прочностной отчёт Ansys, задайте нагрузки на странице нового заказа.</p>
+{% endif %}
+{% if geom_docs %}<p style="margin-top:14px">Отчёт по геометрии: {% for f in geom_docs %}<a class="btn light" href="/g/{{ g.id }}/files/{{ f }}">{{ f }}</a> {% endfor %}</p>{% endif %}
+<p style="margin-top:16px"><a class="btn light" href="/g/{{ g.id }}">← Вернуться к заказу</a> <a class="btn light" href="/cabinet">В кабинет</a></p>
+</div>
+{% endif %}
 <p class="note">Результаты автоматического расчёта носят расчётно-справочный характер. Перед применением в ЭПБ и проектной документации требуется проверка аттестованным экспертом (<a href="/offer#disclaimer">подробнее</a>).</p>{% endblock %}

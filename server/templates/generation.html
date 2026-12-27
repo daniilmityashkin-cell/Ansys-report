@@ -28,7 +28,7 @@
 {% else %}<div class="card actionbar"><div><b>Собрать технический отчёт одним нажатием</b><p class="muted" style="margin:4px 0 0">Рассчитаем нагрузки, построим модель и посчитаем в Ansys на нашем сервере — отчёт появится на этой странице.{% if mode == 'credit' %} Будет списана 1 генерация из пакета (осталось {{ user.credit_count }}).{% elif mode == 'pay' %} Разовая генерация доступна один раз на аккаунт.{% endif %}</p></div>
 <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><form method="post" action="/g/{{ g.id }}/pay" onsubmit="try{sessionStorage.setItem('ar_auto{{ g.id }}','1')}catch(e){}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn">Собрать отчёт{% if mode == 'pay' %} — {{ st.price_generation_rub|rub }} ₽{% endif %}</button></form><a class="btn light" href="/invoice?g={{ g.id }}">Оплатить по счёту (юрлица)</a></div></div>{% endif %}
-{% elif g.status == 'done' and st.server_calc %}<div class="card" id="agent"><h2>Технический отчёт</h2>
+{% elif g.status == 'done' and st.server_calc and (has_ansys_pkg or (agent and (agent.stage != 'idle' or agent.files))) %}<div class="card" id="agent"><h2>Технический отчёт</h2>
 <div class="calc" id="calc"><div class="spin" id="calcspin"></div><div><b id="calcstage">{{ 'Готов' if agent and agent.stage == 'done' else 'Готовим расчёт…' }}</b>
 <p class="muted" id="calcmsg" style="margin:4px 0 0">Расчёт в Ansys идёт на нашем сервере. Ничего устанавливать и держать открытым не нужно: можно закрыть страницу, отчёт появится здесь.</p></div></div>
 <ol class="calcsteps" id="calcsteps"><li data-s="queued">В очереди</li><li data-s="download">Подготовка модели</li><li data-s="build">Модель и сетка в Ansys</li><li data-s="solve">Расчёт и отчёт</li><li data-s="done">Готово</li></ol>
@@ -50,7 +50,7 @@ function tick(){fetch("/g/"+gid+"/agent.json").then(function(r){return r.json()}
  document.getElementById("agentfiles").innerHTML=(a.files||[]).filter(function(n){return /\.(docx|xlsx|pdf)$/i.test(n)}).map(function(n){return '<p><a class="btn" href="/g/'+gid+'/agent-files/'+encodeURIComponent(n)+'">'+lab(n)+'</a></p>'}).join("");
  if(s=="done"||s=="error"){clearInterval(timer)}}).catch(function(){});}
 tick();timer=setInterval(tick,5000);})();</script>
-{% elif g.status == 'done' %}<div class="card" id="agent"><h2>Технический отчёт: расчёт в Ansys на вашем компьютере</h2>
+{% elif g.status == 'done' and not st.server_calc %}<div class="card" id="agent"><h2>Технический отчёт: расчёт в Ansys на вашем компьютере</h2>
 <p class="muted">Нажмите кнопку: откроется помощник, сам скачает модель, запустит Ansys, посчитает и пришлёт готовый отчёт сюда. Ничего искать в папках не нужно. Нужен установленный Ansys и помощник (ставится один раз: <a href="/agent/setup">инструкция</a>).</p>
 <p><a class="btn" id="agentbtn" href="{{ agent_url }}">Собрать отчёт в Ansys</a> <a class="btn light" href="#files">Файлы</a></p>
 <details class="more"><summary>Не запускается? Запуск вручную</summary><p class="muted">Скопируйте и выполните в PowerShell:</p><pre style="white-space:pre-wrap;word-break:break-all">cd C:\Ansys-report; python -m ansys_report agent "{{ agent_url }}"</pre></details>
@@ -61,7 +61,7 @@ tick();timer=setInterval(tick,5000);})();</script>
 var names={idle:'Ожидание запуска помощника',download:'Скачиваю модель…',build:'Строю модель и сетку в Ansys…',solve:'Считаю и собираю отчёт (до 40 минут)…',upload:'Отправляю отчёт…',done:'Готово',error:'Ошибка'};
 function tick(){fetch('/g/'+gid+'/agent.json').then(function(r){return r.json()}).then(function(a){
 var t=(names[a.stage]||a.stage||'');if(a.message)t+=(t?' · ':'')+a.message;st.textContent=t;
-function lab(n){var l=n.toLowerCase();if(l.slice(-5)=='.docx')return 'Технический отчёт (Word)';if(l.slice(-5)=='.xlsx')return 'Таблицы замеров (Excel)';if(l.indexOf('points_')==0&&l.indexOf('full')>0)return 'Точки: полный резервуар (текст)';if(l.indexOf('points_')==0)return 'Точки: пустой резервуар (текст)';return n}
+function lab(n){var l=n.toLowerCase();if(l.slice(-5)=='.docx')return 'Технический отчёт (Word)';if(l.slice(-4)=='.pdf')return 'Технический отчёт (PDF)';if(l.slice(-5)=='.xlsx')return 'Таблицы замеров (Excel)';if(l.indexOf('points_')==0&&l.indexOf('full')>0)return 'Точки: полный резервуар (текст)';if(l.indexOf('points_')==0)return 'Точки: пустой резервуар (текст)';return n}
 fl.innerHTML=(a.files||[]).map(function(n){return '<p><a class="btn light" href="/g/'+gid+'/agent-files/'+encodeURIComponent(n)+'" title="'+n+'">'+lab(n)+'</a></p>'}).join('');
 }).catch(function(){});}
 tick();setInterval(tick,5000);})();</script>

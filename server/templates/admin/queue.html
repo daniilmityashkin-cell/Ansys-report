@@ -1,0 +1,42 @@
+{% extends "admin/_base.html" %}{% block title %}Очередь Ansys{% endblock %}{% block body %}
+<h1>Очередь расчётов Ansys</h1>
+<div class="kpis" style="margin-bottom:12px">
+<div class="kpi acc"><small>В очереди</small><b>{{ counts.queued }}</b></div>
+<div class="kpi"><small>В работе</small><b>{{ counts.active }}</b></div>
+<div class="kpi"><small>Зависшие (&gt;4 ч)</small><b>{{ counts.stale }}</b></div>
+<div class="kpi"><small>Ошибки</small><b>{{ counts.error }}</b></div>
+<div class="kpi"><small>Готово</small><b>{{ counts.done }}</b></div>
+</div>
+<div class="periods">
+{% for k, t in [('','Все'),('active','Очередь и в работе'),('error','Ошибки и зависшие'),('done','Готово')] %}
+<a href="/admin/queue{{ '?s=' + k if k }}" class="{{ 'on' if s == k }}">{{ t }}</a>{% endfor %}
+</div>
+<div class="card"><div class="tw">
+<table class="cards">
+<thead><tr><th>Заказ</th><th>Клиент</th><th>Этап</th><th>Обновлено</th><th>Файлы / сообщение</th><th>Действие</th></tr></thead>
+<tbody>
+{% for r in rows %}
+<tr>
+<td class="first">№{{ r.g.id }}<br><small>{{ r.g.title }}</small></td>
+<td data-l="Клиент"><a href="/admin/clients/{{ r.g.user_id }}">{{ r.email }}</a></td>
+<td data-l="Этап"><span class="tag {{ r.tag }}">{{ r.label }}</span></td>
+<td data-l="Обновлено">{{ r.updated_str }}</td>
+<td data-l="Файлы / сообщение">
+{% if r.files %}{{ r.files|join(', ') }}{% endif %}
+{% if r.message %}<div class="muted" style="font-size:12.5px;margin-top:2px;word-break:break-word">{{ r.message }}</div>{% endif %}
+{% if not r.files and not r.message %}<span class="muted">—</span>{% endif %}
+</td>
+<td data-l="Действие">
+{% if r.can_requeue %}
+<form method="post" action="/admin/queue/{{ r.g.id }}/requeue" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn l" style="padding:6px 12px;font-size:13px">В очередь</button></form>
+{% elif not r.has_pkg %}<span class="muted" style="font-size:12.5px">нет пакета</span>
+{% else %}<span class="muted" style="font-size:12.5px">выполняется</span>{% endif %}
+</td>
+</tr>
+{% else %}
+<tr><td class="first muted" colspan="6">Заказов в очереди расчёта пока нет.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div></div>
+{% endblock %}

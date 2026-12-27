@@ -11,7 +11,17 @@
 {% endif %}
 <p class="sub">Осталось генераций в пакетах: <b>{% if unlimited %}∞ (безлимитный аккаунт){% else %}{{ user.credit_count }}{% endif %}</b> · <a href="/packs">купить пакет</a></p>
 <p><a class="btn" href="/studio">Новая генерация</a></p>
-<div class="card">{% if gens %}<table><tr><th>№</th><th>Название</th><th>Дата</th><th>Статус</th></tr>
-{% for g in gens %}<tr><td><a href="/g/{{ g.id }}">{{ g.id }}</a></td><td><a href="/g/{{ g.id }}">{{ g.title }}</a></td><td>{{ g.created.strftime('%d.%m.%Y %H:%M') }}</td>
-<td><span class="tag {{ g.status }}">{{ {'draft':'замеры приняты','paid':'оплачено','running':'считается','done':'готово','error':'ошибка'}[g.status] }}</span></td></tr>{% endfor %}</table>
-{% else %}<p class="muted">Генераций пока нет.</p>{% endif %}</div>{% endblock %}
+<div class="card">{% if rows %}<div class="tablewrap"><table><tr><th>№</th><th>Название</th><th>Дата</th><th>Статус</th><th>Файлы / действия</th></tr>
+{% for r in rows %}{% set g = r.g %}<tr><td><a href="/g/{{ g.id }}">{{ g.id }}</a></td><td><a href="/g/{{ g.id }}">{{ g.title }}</a></td><td>{{ g.created.strftime('%d.%m.%Y %H:%M') }}</td>
+<td><span class="tag {{ r.tag }}">{{ r.label }}</span></td>
+<td>{% if r.report_files %}{% for fn, lbl in r.report_files %}<a href="/g/{{ g.id }}/agent-files/{{ fn|urlencode }}">{{ lbl }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
+{% elif g.status == 'draft' %}<form method="post" action="/g/{{ g.id }}/delete" style="display:inline" onsubmit="return confirm('Удалить черновик №{{ g.id }}?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Удалить</button></form>
+{% else %}<a href="/g/{{ g.id }}" class="muted">Открыть</a>{% endif %}</td></tr>{% endfor %}</table></div>
+{% else %}<p class="muted">Генераций пока нет.</p>{% endif %}</div>
+{% if invoices %}
+<div class="card"><h2>Мои запросы счетов (B2B)</h2><div class="tablewrap"><table><tr><th>№</th><th>Дата</th><th>Организация</th><th>Тариф</th><th>Статус</th></tr>
+{% for ir in invoices %}<tr><td>№{{ ir.id }}</td><td>{{ ir.created.strftime('%d.%m.%Y') }}</td><td>{{ ir.company }}</td>
+<td>{% if ir.kind == 'pack' %}Пакет {{ ir.qty }} ген.{% elif ir.kind == 'generation' %}1 генерация{% else %}Индивидуальный{% endif %}{% if ir.amount_rub %} ({{ ir.amount_rub|rub }} ₽){% endif %}</td>
+<td><span class="tag {{ 'done' if ir.status == 'paid' else ('error' if ir.status == 'canceled' else 'running') }}">{{ {'new':'на рассмотрении','invoiced':'счёт выставлен','paid':'оплачен','canceled':'отменён'}.get(ir.status, ir.status) }}</span></td></tr>{% endfor %}
+</table></div></div>
+{% endif %}{% endblock %}

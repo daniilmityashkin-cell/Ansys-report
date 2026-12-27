@@ -563,13 +563,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not u:
                 return RedirectResponse("/login", status_code=303)
             gens = db.scalars(select(Generation).where(Generation.user_id == u.id).order_by(Generation.id.desc())).all()
+            invoices = db.scalars(
+                select(InvoiceRequest).where(InvoiceRequest.user_id == u.id).order_by(InvoiceRequest.id.desc()).limit(20)
+            ).all()
+            rows = []
+            for g in gens:
+                st_tag, st_label = g.status, {"draft": "замеры приняты", "paid": "оплачено", "running": "подготовка модели", "done": "геометрия готова", "error": "ошибка"}.get(g.status, g.status)
+                report_files: list[tuple[str, str]] = []
+                if g.status == "done":
+                    a = agent_state(g.id)
+                    stage = a.get("stage") or ""
+                    has_pkg = (gen_dir(g.id) / "result" / "ansys_model").exists()
+                    for fn in a.get("files") or []:
+                        fl = fn.lower()
+                        if fl.endswith(".docx"):
+                            report_files.append((fn, "Word"))
+                        elif fl.endswith(".pdf"):
+                            report_files.append((fn, "PDF"))
+                        elif fl.endswith(".xlsx"):
+                            report_files.append((fn, "Excel"))
+                    if stage == "done" or report_files:
+                        st_tag, st_label = "done", "отчёт готов"
+                    elif stage == "error":
+                        st_tag, st_label = "error", "ошибка расчёта"
+                    elif stage == "queued":
+                        st_tag, st_label = "running", "в очереди Ansys"
+                    elif stage in ("taken", "download", "build", "solve", "upload"):
+                        st_tag, st_label = "running", "считается в Ansys"
+                    elif has_pkg and not st.server_calc:
+                        st_tag, st_label = "done", "ждёт помощник Ansys"
+                rows.append({"g": g, "tag": st_tag, "label": st_label, "report_files": report_files})
             return render(
-                request, "cabinet.html", u, gens=gens, unlimited=is_unlimited(u),
+                request, "cabinet.html", u, gens=gens, rows=rows, invoices=invoices, unlimited=is_unlimited(u),
                 mailer_configured=mailer.configured,
                 verified_ok=request.query_params.get("verified") == "1",
                 verify_sent=request.query_params.get("verify_sent") == "1",
                 verify_wait=request.query_params.get("verify_wait") == "1",
             )
+
+    @app.post("/g/{gid}/delete")
+    def delete_draft(request: Request, gid: int, csrf: str = Form("")):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        import shutil
+        with Session() as db:
+            u, g = _owned(db, request, gid)
+            if not u:
+                return RedirectResponse("/login", status_code=303)
+            if not g:
+                return HTMLResponse("Не найдено", status_code=404)
+            if g.status != "draft":
+                return HTMLResponse("Удалить можно только неоплаченный черновик.", status_code=400)
+            title = g.title
+            db.delete(g)
+            crm.log(db, "generation_delete", user_id=u.id, request=request, commit=False, generation=gid, title=title)
+            db.commit()
+        shutil.rmtree(gen_dir(gid), ignore_errors=True)
+        return RedirectResponse("/cabinet", status_code=303)
 
     @app.get("/new")
     def new_form():
@@ -978,6 +1029,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                           report_saved=rdata is not None, report_error=request.query_params.get("report_error", "")[:400],
                           has_preview=preview_ready(g.id),
                           files=_files(g.id) if g.status == "done" else [],
+                          has_ansys_pkg=(gen_dir(g.id) / "result" / "ansys_model").exists() if g.status == "done" else False,
                           agent_url=(f"ansysreport://run?server={(st.public_url or str(request.base_url)).rstrip('/')}&g={g.id}&t={agent_token(g.id)}"
                                      if g.status == "done" else ""),
                           agent=agent_state(g.id) if g.status == "done" else None)
@@ -1165,7 +1217,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             p = Payment(user_id=u.id, kind="generation", generation_id=g.id, amount_rub=st.price_generation_rub, provider=st.payment_provider)
             db.add(p)
             db.flush()
-            url = get_provider(st.payment_provider).create(p, f"{st.base_url}/g/{g.id}", f"Генерация геометрии №{g.id}")
+            url = get_provider(st.payment_provider).create(
+                p, f"{_site_origin(request)}/g/{g.id}", f"Генерация геометрии №{g.id}", customer_email=u.email
+            )
             db.commit()
             return RedirectResponse(url, status_code=303)
 
@@ -1583,7 +1637,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             crm.log(db, "pack_start", user_id=u.id, request=request, commit=False, qty=n, amount=st.packs[n])
             db.add(p)
             db.flush()
-            url = get_provider(st.payment_provider).create(p, f"{st.base_url}/packs", f"Пакет {n} генераций")
+            url = get_provider(st.payment_provider).create(
+                p, f"{_site_origin(request)}/packs", f"Пакет {n} генераций", customer_email=u.email
+            )
             db.commit()
             return RedirectResponse(url, status_code=303)
 
@@ -1595,7 +1651,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return RedirectResponse("/login", status_code=303)
             if not g:
                 return HTMLResponse("Не найдено", status_code=404)
-            return render(request, "report.html", u, g=g)
+            agent = agent_state(g.id) if g.status == "done" else None
+            has_ansys_pkg = (gen_dir(g.id) / "result" / "ansys_model").exists() if g.status == "done" else False
+            report_files: list[tuple[str, str]] = []
+            for fn in (agent or {}).get("files") or []:
+                fl = fn.lower()
+                if fl.endswith(".docx"):
+                    report_files.append((fn, "Технический отчёт (Word)"))
+                elif fl.endswith(".pdf"):
+                    report_files.append((fn, "Технический отчёт (PDF)"))
+                elif fl.endswith(".xlsx"):
+                    report_files.append((fn, "Таблицы (Excel)"))
+            geom_docs = [f for f in (_files(g.id) if g.status == "done" else []) if f.lower().endswith(".docx")]
+            return render(
+                request, "report.html", u, g=g, agent=agent, has_ansys_pkg=has_ansys_pkg,
+                report_files=report_files, geom_docs=geom_docs,
+            )
 
     def recover():
         """После перезапуска сервера: незавершённые расчёты запускаем заново."""

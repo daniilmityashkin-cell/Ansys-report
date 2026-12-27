@@ -9,7 +9,10 @@ import csv
 import datetime as dt
 import io
 import json
+import os
 import secrets
+import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import Form, Request
@@ -21,9 +24,10 @@ from .models import Event, Generation, InvoiceRequest, Payment, User, now
 
 # названия событий в ленте
 KINDS = {"visit": "Визит на сайт", "register": "Регистрация", "login": "Вход", "generation": "Создал заказ (замеры)",
+         "generation_delete": "Удалил черновик",
          "loads": "Задал нагрузки", "report_data": "Заполнил данные отчёта", "pay_start": "Нажал «Собрать отчёт» / оплату",
          "paid": "Оплата прошла", "pack_start": "Выбрал пакет", "files_ready": "Модель подготовлена, в очереди на расчёт", "job_done": "Технический отчёт готов", "job_error": "Ошибка расчёта",
-         "download": "Скачал файлы", "agent": "Помощник Ansys", "credits": "Выданы генерации (вручную)",
+         "download": "Скачал файлы", "agent": "Помощник Ansys", "agent_requeue": "Повторный запуск расчёта", "credits": "Выданы генерации (вручную)",
          "credit_refund": "Возврат генерации при ошибке", "password_reset_request": "Запросил сброс пароля",
          "password_reset": "Сбросил пароль", "email_verified": "Подтвердил почту", "disk_cleanup": "Очистка диска",
          "lead": "Заявка с сайта"}
@@ -238,6 +242,70 @@ def install(app, Session, current_user, templates, csrf_token, csrf_ok, settings
     def deny(request):
         return RedirectResponse("/login", status_code=303) if not request.session.get("uid") else HTMLResponse("Нет доступа", status_code=403)
 
+    ACTIVE_STAGES = {"taken", "download", "build", "solve", "upload"}
+    STAGE_LABELS = {
+        "queued": ("running", "в очереди"),
+        "taken": ("running", "взят сервером"),
+        "download": ("running", "скачивание"),
+        "build": ("running", "модель и сетка"),
+        "solve": ("running", "расчёт Ansys"),
+        "upload": ("running", "загрузка отчёта"),
+        "done": ("done", "готов"),
+        "error": ("error", "ошибка"),
+        "stale": ("error", "завис (>4 ч)"),
+        "idle": ("pending", "не запущен"),
+    }
+
+    def _queue_snapshot(db):
+        now_ts = time.time()
+        gens_root = st.data_dir / "generations"
+        rows = []
+        counts = {"queued": 0, "active": 0, "stale": 0, "error": 0, "done": 0}
+        q = (
+            select(Generation, User.email)
+            .join(User, User.id == Generation.user_id)
+            .where(Generation.status == "done")
+            .order_by(Generation.id.desc())
+            .limit(300)
+        )
+        for g, email in db.execute(q).all():
+            gdir = gens_root / str(g.id)
+            sf = gdir / "agent" / "status.json"
+            has_pkg = (gdir / "result" / "ansys_model").exists()
+            if not sf.exists() and not has_pkg:
+                continue
+            state = {}
+            if sf.exists():
+                try:
+                    state = json.loads(sf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    state = {}
+            stage = str(state.get("stage") or g.agent_stage or "idle")
+            updated = float(state.get("updated") or g.agent_updated or 0.0)
+            is_stale = stage in ACTIVE_STAGES and updated > 0 and (now_ts - updated) > 4 * 3600
+            eff_stage = "stale" if is_stale else stage
+            if eff_stage == "queued":
+                counts["queued"] += 1
+            elif eff_stage in ACTIVE_STAGES:
+                counts["active"] += 1
+            elif eff_stage == "stale":
+                counts["stale"] += 1
+            elif eff_stage == "error":
+                counts["error"] += 1
+            elif eff_stage == "done":
+                counts["done"] += 1
+            fdir = gdir / "agent" / "files"
+            files = sorted(p.name for p in fdir.iterdir() if p.is_file()) if fdir.exists() else []
+            tag, label = STAGE_LABELS.get(eff_stage, ("pending", eff_stage))
+            upd_str = dt.datetime.fromtimestamp(updated).strftime("%d.%m %H:%M") if updated > 0 else "—"
+            can_requeue = has_pkg and eff_stage in ("error", "stale", "done", "idle")
+            rows.append({
+                "g": g, "email": email, "stage": eff_stage, "tag": tag, "label": label,
+                "message": str(state.get("message") or ""), "updated_str": upd_str,
+                "files": files, "has_pkg": has_pkg, "can_requeue": can_requeue,
+            })
+        return rows, counts
+
     @app.get("/admin", response_class=HTMLResponse)
     def admin_home(request: Request, p: str = "30"):
         with Session() as db:
@@ -246,11 +314,53 @@ def install(app, Session, current_user, templates, csrf_token, csrf_ok, settings
                 return deny(request)
             p = p if p in PERIODS else "30"
             open_invoices = db.scalar(select(func.count()).select_from(InvoiceRequest).where(InvoiceRequest.status == "new")) or 0
+            _, queue_counts = _queue_snapshot(db)
             return page(
                 request, "dashboard.html", u, d=dashboard(db, p), period=p, tab="home",
-                disk=disk_usage(st.data_dir), open_invoices=open_invoices,
+                disk=disk_usage(st.data_dir), open_invoices=open_invoices, queue_counts=queue_counts,
                 cleaned=request.query_params.get("cleaned", ""), removed=request.query_params.get("removed", ""),
             )
+
+    @app.get("/admin/queue", response_class=HTMLResponse)
+    def admin_queue(request: Request, s: str = ""):
+        with Session() as db:
+            u = admin(request, db)
+            if not u:
+                return deny(request)
+            rows, counts = _queue_snapshot(db)
+            if s == "active":
+                rows = [r for r in rows if r["stage"] == "queued" or r["stage"] in ACTIVE_STAGES]
+            elif s == "error":
+                rows = [r for r in rows if r["stage"] in ("error", "stale")]
+            elif s == "done":
+                rows = [r for r in rows if r["stage"] == "done"]
+            return page(request, "queue.html", u, rows=rows, counts=counts, s=s, tab="queue")
+
+    @app.post("/admin/queue/{gid}/requeue")
+    def admin_queue_requeue(request: Request, gid: int, csrf: str = Form("")):
+        if not csrf_ok(request.session, csrf):
+            return HTMLResponse("Сессия устарела. Обновите страницу.", status_code=400)
+        with Session() as db:
+            u = admin(request, db)
+            if not u:
+                return deny(request)
+            g = db.get(Generation, gid)
+            if not g or g.status != "done":
+                return HTMLResponse("Не найдено", status_code=404)
+            gdir = st.data_dir / "generations" / str(gid)
+            if not (gdir / "result" / "ansys_model").exists():
+                return HTMLResponse("Пакет модели для Ansys отсутствует (возможно, удалён по сроку хранения).", status_code=400)
+            ad = gdir / "agent"
+            ad.mkdir(parents=True, exist_ok=True)
+            ts = time.time()
+            rec = {"stage": "queued", "message": "Повторный запуск администратором", "updated": ts}
+            tmp = ad / f"status.json.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, ad / "status.json")
+            db.execute(update(Generation).where(Generation.id == gid).values(agent_stage="queued", agent_updated=ts))
+            log(db, "agent_requeue", user_id=g.user_id, commit=False, generation=gid, by=u.email)
+            db.commit()
+        return RedirectResponse("/admin/queue", status_code=303)
 
     @app.post("/admin/cleanup")
     def admin_cleanup(request: Request, csrf: str = Form("")):

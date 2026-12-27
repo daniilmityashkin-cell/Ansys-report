@@ -25,6 +25,10 @@ def backup(data_dir: Path, dest: Path, keep: int = 14) -> Path:
                 src.backup(dst)                      # согласованная копия, пока сайт пишет в базу
             src.close(); dst.close()
             z.write(copy, "site.db")
+        for key_file in ("secret.key", "worker_token.txt"):
+            kf = data_dir / key_file
+            if kf.exists():
+                z.write(kf, key_file)
         gens = data_dir / "generations"
         if gens.exists():
             for p in gens.rglob("*"):

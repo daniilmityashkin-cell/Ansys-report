@@ -1034,3 +1034,151 @@ def test_disk_cleanup_preserves_active_and_prunes_old(tmp_path):
     assert c_adm.post("/admin/cleanup", data={"csrf": csrf_of(c_adm, "/admin")}, follow_redirects=False).status_code == 303
 
 
+def test_report_page_cabinet_stages_and_draft_delete(tmp_path):
+    """/g/{gid}/report показывает реальный статус и файлы (без заглушки «в разработке»); /cabinet показывает этап Ansys и даёт удалять только черновики."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="q" * 32))
+    c = TestClient(app)
+    register(c, email="ux@example.com")
+
+    # 1. Заказ только по геометрии (без нагрузок): не крутит вечный спиннер Ansys
+    gen_geom = new_generation(c).headers["location"]
+    gid_geom = int(gen_geom.rsplit("/", 1)[1])
+    _pay_fake(c, gen_geom)
+    gpage = c.get(gen_geom).text
+    assert 'id="agent"' not in gpage
+    rpage_geom = c.get(f"{gen_geom}/report").text
+    assert "в разработке" not in rpage_geom and "Отчёт по геометрии" in rpage_geom
+
+    # Оплаченный заказ удалить нельзя
+    assert c.post(f"/g/{gid_geom}/delete", data={"csrf": csrf_of(c, "/cabinet")}).status_code == 400
+
+    # 2. Черновик можно удалить из кабинета (и папка с диска уходит)
+    gen_draft = new_generation(c).headers["location"]
+    gid_draft = int(gen_draft.rsplit("/", 1)[1])
+    assert (tmp_path / "generations" / str(gid_draft)).exists()
+    del_r = c.post(f"/g/{gid_draft}/delete", data={"csrf": csrf_of(c, "/cabinet")}, follow_redirects=False)
+    assert del_r.status_code == 303 and del_r.headers["location"] == "/cabinet"
+    assert not (tmp_path / "generations" / str(gid_draft)).exists()
+
+    # 3. Заказ с нагрузками -> в очереди -> загрузка Word и PDF -> видно в /cabinet и /g/{gid}/report
+    # выдадим кредит, чтобы оплатить второй заказ на том же аккаунте
+    from server.models import User
+    with app.state.Session() as db:
+        u = db.query(User).filter(User.email == "ux@example.com").one()
+        u.credits = 1
+        db.commit()
+    tok_f = csrf_of(c, "/new/table")
+    data = {"csrf": tok_f, "title": "РВС-Отчёт", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+            "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+            "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+            "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+    gen2 = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+    gid2 = int(gen2.rsplit("/", 1)[1])
+    _report_data(c, gen2)
+    assert c.post(f"{gen2}/pay", data={"csrf": csrf_of(c, gen2)}, follow_redirects=False).status_code == 303
+    assert "в очереди Ansys" in c.get("/cabinet").text
+    assert "Заказ в очереди" in c.get(f"{gen2}/report").text
+
+    H = {"Authorization": f"Bearer {app.state.settings.worker_token}"}
+    job = TestClient(app).post("/worker/next", headers=H).json()
+    assert job["gid"] == gid2
+    assert TestClient(app).post(f"/agent/{gid2}/upload?t={job['t']}", files={"file": ("report.docx", b"PK\x03\x04")}).status_code == 200
+    assert TestClient(app).post(f"/agent/{gid2}/upload?t={job['t']}", files={"file": ("report.pdf", b"%PDF-1.4")}).status_code == 200
+    assert TestClient(app).post(f"/agent/{gid2}/status?t={job['t']}", json={"stage": "done", "message": "OK"}).status_code == 200
+
+    # Запрос счёта B2B виден в личном кабинете пользователя
+    c.post("/invoice", data={"csrf": csrf_of(c, "/invoice"), "plan": "pack:10", "company": "ООО Кабинет", "inn": "7700112233", "email": "ux@example.com"})
+    cab = c.get("/cabinet").text
+    assert "отчёт готов" in cab and "Word" in cab and "PDF" in cab and "ООО Кабинет" in cab
+    rep = c.get(f"{gen2}/report").text
+    assert "Технический отчёт (Word)" in rep and "Технический отчёт (PDF)" in rep and "в разработке" not in rep
+
+
+def test_admin_queue_and_requeue(tmp_path):
+    """/admin/queue показывает очередь/ошибки Ansys и позволяет перезапустить упавший расчёт в очередь."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="a" * 32, admin_emails=frozenset({"boss@example.com"})))
+    c = TestClient(app)
+    register(c, email="cli@example.com")
+    tok_f = csrf_of(c, "/new/table")
+    data = {"csrf": tok_f, "title": "РВС-Очередь", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+            "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+            "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+            "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+    gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+    gid = int(gen.rsplit("/", 1)[1])
+    _pay_fake(c, gen)
+
+    H = {"Authorization": f"Bearer {app.state.settings.worker_token}"}
+    job = TestClient(app).post("/worker/next", headers=H).json()
+    assert job["gid"] == gid
+    TestClient(app).post(f"/agent/{gid}/status?t={job['t']}", json={"stage": "error", "message": "Ansys лицензия занята"})
+    assert TestClient(app).post("/worker/next", headers=H).status_code == 204
+    assert c.get("/admin/queue").status_code == 403
+
+    a = TestClient(app)
+    register(a, email="boss@example.com")
+    dash = a.get("/admin").text
+    assert "Очередь Ansys" in dash and "ошибок" in dash
+    qpage = a.get("/admin/queue?s=error").text
+    assert "РВС-Очередь" in qpage and "Ansys лицензия занята" in qpage
+
+    r_req = a.post(f"/admin/queue/{gid}/requeue", data={"csrf": csrf_of(a, "/admin/queue")}, follow_redirects=False)
+    assert r_req.status_code == 303 and r_req.headers["location"] == "/admin/queue"
+    job2 = TestClient(app).post("/worker/next", headers=H).json()
+    assert job2["gid"] == gid
+
+
+def test_yookassa_receipt_54fz_payload(monkeypatch):
+    """YooKassaProvider: без ASR_YOOKASSA_RECEIPT чек не шлётся; при ASR_YOOKASSA_RECEIPT=1 добавляется валидный блок receipt (54-ФЗ)."""
+    from server.models import Payment
+    from server.payments import YooKassaProvider
+
+    sent_bodies = []
+
+    class FakeResp:
+        def raise_for_status(self): pass
+        def json(self): return {"id": "yk-1", "confirmation": {"confirmation_url": "https://yookassa.ru/pay/1"}}
+
+    class FakeClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def post(self, url, json, headers):
+            sent_bodies.append(json)
+            return FakeResp()
+
+    monkeypatch.setenv("ASR_YOOKASSA_SHOP_ID", "12345")
+    monkeypatch.setenv("ASR_YOOKASSA_SECRET", "test_secret")
+    monkeypatch.delenv("ASR_YOOKASSA_RECEIPT", raising=False)
+    monkeypatch.setattr(YooKassaProvider, "_client", lambda self: FakeClient())
+
+    p1 = Payment(id=1, user_id=1, kind="generation", amount_rub=1500)
+    YooKassaProvider().create(p1, "https://site/g/1", "Генерация №1", customer_email="buyer@example.com")
+    assert "receipt" not in sent_bodies[-1]
+
+    monkeypatch.setenv("ASR_YOOKASSA_RECEIPT", "1")
+    monkeypatch.setenv("ASR_YOOKASSA_VAT_CODE", "1")
+    monkeypatch.setenv("ASR_YOOKASSA_TAX_SYSTEM", "2")
+    p2 = Payment(id=2, user_id=1, kind="pack", qty=10, amount_rub=12000)
+    YooKassaProvider().create(p2, "https://site/packs", "Пакет 10 генераций", customer_email="buyer@example.com")
+    rec = sent_bodies[-1]["receipt"]
+    assert rec["customer"]["email"] == "buyer@example.com"
+    assert rec["tax_system_code"] == 2
+    assert rec["items"][0]["amount"] == {"value": "12000.00", "currency": "RUB"}
+    assert rec["items"][0]["vat_code"] == 1 and rec["items"][0]["payment_subject"] == "service"
+
+
+def test_backup_includes_keys_and_db(tmp_path):
+    """tools/backup.py включает в архив site.db, secret.key, worker_token.txt и generations/."""
+    import zipfile
+    from tools.backup import backup
+    data_dir = tmp_path / "data"
+    app = create_app(Settings(data_dir=data_dir, inline_jobs=True))
+    (data_dir / "generations" / "1").mkdir(parents=True, exist_ok=True)
+    (data_dir / "generations" / "1" / "input.json").write_text("{}", encoding="utf-8")
+    out = backup(data_dir, tmp_path / "backups", keep=2)
+    with zipfile.ZipFile(out) as z:
+        names = set(z.namelist())
+    assert {"site.db", "secret.key", "worker_token.txt", "generations/1/input.json"} <= names
+
+
+
