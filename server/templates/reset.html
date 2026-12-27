@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}Новый пароль — ANSYS REPORT{% endblock %}{% block body %}
+<div class="center"><div class="card auth"><h1>Новый пароль</h1>
+{% if invalid %}
+<div class="err">Ссылка для сброса пароля недействительна, устарела или уже использована.</div>
+<p class="row"><a class="btn" href="/forgot">Запросить новую ссылку</a> <a href="/login" class="muted">Ко входу</a></p>
+{% else %}
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="muted" style="text-align:center;margin:0 0 12px">Аккаунт: <b>{{ email }}</b></p>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<label>Новый пароль (не короче 8 символов)</label><div class="pw"><input type="password" name="password" minlength="8" required><button type="button" aria-label="Показать пароль"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/></svg></button></div>
+<label>Повторите пароль</label><div class="pw"><input type="password" name="password2" minlength="8" required><button type="button" aria-label="Показать пароль"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/></svg></button></div>
+<p class="row"><button class="btn">Сохранить пароль</button> <a href="/login" class="muted">Отмена</a></p>
+</form>
+{% endif %}
+</div></div>{% endblock %}

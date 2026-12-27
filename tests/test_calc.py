@@ -689,3 +689,27 @@ def test_launcher_bats_preserve_errorlevel(tmp_path):
         assert 'set "RC=%ERRORLEVEL%"' in txt and "exit /b %RC%" in txt, name
     assert 'if "%RC%"=="0"' in (pkg / "Make_report.bat").read_text(encoding="ascii")
 
+
+def test_agent_cleanup_work_prunes_old_packages(tmp_path, monkeypatch):
+    """_cleanup_work удаляет устаревшие pkg_* и pkg_*.zip, не трогая свежие и текущий keep_gid."""
+    import os
+    import time
+    from ansys_report import agent
+    monkeypatch.setattr(agent, "WORK", tmp_path)
+    now_ts = time.time()
+    old_ts = now_ts - 10 * 86400
+
+    p1 = tmp_path / "pkg_1"; p1.mkdir(); (p1 / "a.txt").write_text("1")
+    z1 = tmp_path / "pkg_1.zip"; z1.write_bytes(b"zip1")
+    p2 = tmp_path / "pkg_2"; p2.mkdir(); (p2 / "a.txt").write_text("2")
+    p3 = tmp_path / "pkg_3"; p3.mkdir(); (p3 / "a.txt").write_text("3")
+    z3 = tmp_path / "pkg_3.zip"; z3.write_bytes(b"zip3")
+    for p in (p1, z1, p3, z3):
+        os.utime(p, (old_ts, old_ts))
+
+    removed = agent._cleanup_work(keep_gid=3, max_age_days=7)
+    assert removed == 2
+    assert not p1.exists() and not z1.exists()
+    assert p2.exists() and p3.exists() and z3.exists()
+
+

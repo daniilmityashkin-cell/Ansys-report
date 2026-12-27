@@ -37,7 +37,8 @@ th{color:var(--muted);font-weight:500;font-size:12.5px}td.r,th.r{text-align:righ
 .tag.Клиент,.tag.paid,.tag.done{color:var(--ok);border-color:rgba(60,207,122,.35);background:rgba(60,207,122,.1)}
 .tag.Постоянный{color:var(--accent);border-color:rgba(255,183,27,.35);background:rgba(255,183,27,.1)}
 .tag.Отказ,.tag.canceled,.tag.error{color:var(--bad);border-color:rgba(255,107,107,.35);background:rgba(255,107,107,.1)}
-.tag.В.работе,.tag.pending,.tag.running{color:var(--blue);border-color:rgba(90,169,255,.35);background:rgba(90,169,255,.1)}
+.tag.В.работе,.tag.pending,.tag.running,.tag.invoiced{color:var(--blue);border-color:rgba(90,169,255,.35);background:rgba(90,169,255,.1)}
+.tag.new{color:var(--accent);border-color:rgba(255,183,27,.35);background:rgba(255,183,27,.1)}
 .muted{color:var(--muted)}small{color:var(--muted)}
 form.filters{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
 input,select,textarea{background:var(--card2);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;min-width:0}

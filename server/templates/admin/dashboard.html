@@ -26,4 +26,15 @@
 <p class="muted" style="font-size:12.5px;margin:8px 0 0">Источник берётся из ссылки с метками (?utm_source=…&utm_medium=…&utm_campaign=…) или из сайта, с которого перешли. Для рекламы ставьте ссылки с utm-метками.</p></div>
 <div class="card"><h2>Последние действия</h2><ul class="feed">{% for e in d.feed %}<li><time>{{ e.t.strftime('%d.%m %H:%M') }}</time><span>{{ e.label }}{% if e.email %} · <a href="/admin/clients/{{ e.user_id }}">{{ e.email }}</a>{% endif %}</span>{% if e.meta or e.source %}<span class="m">{{ e.meta }}{% if e.source and e.kind in ('visit','register') %} · {{ e.source }}{% endif %}</span>{% endif %}</li>{% endfor %}</ul>
 <p><a class="btn l" href="/admin/events">Все события</a></p></div>
+<div class="card"><h2>Хранилище и очистка</h2>
+{% if cleaned %}<p style="color:var(--ok);margin:0 0 10px">Очистка выполнена: удалено папок {{ removed }}, освобождено {{ cleaned }} МБ.</p>{% endif %}
+{% if open_invoices %}<p style="margin:0 0 10px">Новых запросов счетов (B2B): <b>{{ open_invoices }}</b> · <a href="/admin/invoices?s=new">открыть</a></p>{% endif %}
+<div class="kv" style="margin-bottom:12px">
+<span>Заказы (generations)</span><span>{{ '%.1f'|format(disk.generations_bytes / 1048576) }} МБ</span>
+<span>Временные сборки студии</span><span>{{ '%.1f'|format(disk.studio_bytes / 1048576) }} МБ</span>
+<span>Всего</span><span><b>{{ '%.1f'|format(disk.total_bytes / 1048576) }} МБ</b></span>
+<span>Срок хранения файлов</span><span>{{ st.retention_days }} дн. (студия: {{ st.studio_ttl_hours }} ч., черновики: {{ st.draft_ttl_days }} дн.)</span>
+</div>
+<form method="post" action="/admin/cleanup" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn l">Очистить устаревшие файлы</button></form>
+</div>
 {% endblock %}

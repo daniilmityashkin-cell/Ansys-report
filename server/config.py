@@ -47,6 +47,26 @@ class Settings:
     server_calc: bool = field(default_factory=lambda: _bool("ASR_SERVER_CALC", True))   # расчёт в Ansys на нашем сервере (очередь), а не у заказчика
     worker_token: str = field(default_factory=lambda: os.environ.get("ASR_WORKER_TOKEN", "").strip())   # токен расчётного сервера (пусто - data_dir/worker_token.txt)
     workers: int = field(default_factory=lambda: int(os.environ.get("ASR_WORKERS", "2")))
+    # почта (сброс пароля, подтверждение email); пусто — письма пишутся в data_dir/mail_outbox.log
+    smtp_host: str = field(default_factory=lambda: os.environ.get("ASR_SMTP_HOST", "").strip())
+    smtp_port: int = field(default_factory=lambda: int(os.environ.get("ASR_SMTP_PORT", "465").strip() or "465"))
+    smtp_user: str = field(default_factory=lambda: os.environ.get("ASR_SMTP_USER", "").strip())
+    smtp_password: str = field(default_factory=lambda: os.environ.get("ASR_SMTP_PASSWORD", "").strip())
+    mail_from: str = field(default_factory=lambda: os.environ.get("ASR_MAIL_FROM", "").strip())
+    mail_inline: bool = False                                                              # тесты: складывать письма в mailer.outbox
+    require_verified_email: bool = field(default_factory=lambda: _bool("ASR_REQUIRE_EMAIL_VERIFY", False))
+    # реквизиты и контакты для оферты и политики (можно заполнить позже после регистрации ИП/ООО)
+    legal_name: str = field(default_factory=lambda: os.environ.get("ASR_LEGAL_NAME", "").strip())
+    legal_inn: str = field(default_factory=lambda: os.environ.get("ASR_LEGAL_INN", "").strip())
+    legal_ogrn: str = field(default_factory=lambda: os.environ.get("ASR_LEGAL_OGRN", "").strip())
+    legal_address: str = field(default_factory=lambda: os.environ.get("ASR_LEGAL_ADDRESS", "").strip())
+    contact_email: str = field(default_factory=lambda: os.environ.get("ASR_CONTACT_EMAIL", "").strip())
+    contact_phone: str = field(default_factory=lambda: os.environ.get("ASR_CONTACT_PHONE", "").strip())
+    # автоочистка диска (0 — отключено)
+    retention_days: int = field(default_factory=lambda: int(os.environ.get("ASR_RETENTION_DAYS", "30").strip() or "30"))
+    draft_ttl_days: int = field(default_factory=lambda: int(os.environ.get("ASR_DRAFT_TTL_DAYS", "14").strip() or "14"))
+    studio_ttl_hours: int = field(default_factory=lambda: int(os.environ.get("ASR_STUDIO_TTL_HOURS", "24").strip() or "24"))
+    report_retention_days: int = field(default_factory=lambda: int(os.environ.get("ASR_REPORT_RETENTION_DAYS", "0").strip() or "0"))
 
     def __post_init__(self):
         self.data_dir = Path(self.data_dir)

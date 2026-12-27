@@ -223,6 +223,38 @@ def _take_lock() -> Path | None:
     return None
 
 
+def _cleanup_work(keep_gid: int | None = None, max_age_days: float | None = None) -> int:
+    """Удаляет старые временные архивы pkg_*.zip и папки pkg_* в WORK (по умолчанию старше 7 дней)."""
+    import time
+    if max_age_days is None:
+        raw = os.environ.get("AR_KEEP_WORK_DAYS", "7").strip()
+        try:
+            max_age_days = float(raw) if raw else 7.0
+        except ValueError:
+            max_age_days = 7.0
+    if max_age_days < 0 or not WORK.exists():
+        return 0
+    now_ts = time.time()
+    cutoff = max_age_days * 86400
+    keep_dir = f"pkg_{keep_gid}" if keep_gid is not None else ""
+    keep_zip = f"pkg_{keep_gid}.zip" if keep_gid is not None else ""
+    removed = 0
+    for entry in list(WORK.iterdir()):
+        name = entry.name
+        try:
+            if entry.is_file() and name.startswith("pkg_") and name.endswith(".zip") and name != keep_zip:
+                if max_age_days == 0 or now_ts - entry.stat().st_mtime > cutoff:
+                    entry.unlink()
+                    removed += 1
+            elif entry.is_dir() and name.startswith("pkg_") and name != keep_dir:
+                if max_age_days == 0 or now_ts - entry.stat().st_mtime > cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _run(info: dict, site: "Site") -> int:
     home = str(Path(__file__).resolve().parent.parent)                      # папка, где лежит пакет ansys_report
     from . import timing
@@ -235,6 +267,7 @@ def _run(info: dict, site: "Site") -> int:
                PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))      # bat-файлы вызывают просто python: должен быть тот же (с установленными пакетами), что запустил помощника
     os.environ["AR_TIMING"] = str(tpath)
     try:
+        _cleanup_work(keep_gid=info["gid"])
         pkg = WORK / f"pkg_{info['gid']}"
         shutil.rmtree(pkg, ignore_errors=True)                # без файлов прошлого пакета (dents.json, beams.json другого резервуара)
         pkg.mkdir(parents=True, exist_ok=True)
@@ -246,6 +279,10 @@ def _run(info: dict, site: "Site") -> int:
             site.download(zpath)
             with zipfile.ZipFile(zpath) as z:
                 z.extractall(pkg)
+            try:
+                zpath.unlink()
+            except OSError:
+                pass
             ideal = pkg / "ideal"
             cached = _ideal_cache(ideal) if (ideal / "Open_in_Ansys.bat").exists() else None
             if cached is not None and cached.exists():          # тот же идеальный РВС уже считали (те же входные данные и скрипты)
@@ -295,6 +332,8 @@ def _run(info: dict, site: "Site") -> int:
             for f in files:
                 site.upload(f)
         site.status("done", "Отчёт сформирован")
+        if os.environ.get("AR_KEEP_WORK_DAYS", "7").strip() == "0":
+            shutil.rmtree(pkg, ignore_errors=True)
         say("Готово: отчёт отправлен на сайт.")
         timing.mark("Агент: diag-logs")
         diag = Path(home) / "diag.bat"

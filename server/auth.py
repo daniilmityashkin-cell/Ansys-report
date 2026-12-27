@@ -1,9 +1,12 @@
 """Пароли (argon2), сессии, CSRF, простая защита от подбора пароля."""
 from __future__ import annotations
+import hashlib
+import hmac
 import secrets
 import time
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, InvalidHashError
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 _ph = PasswordHasher()
 EMAIL_MAX = 254
@@ -107,3 +110,40 @@ class LoginLimiter:
 
     def ok(self, key: str):
         self.fails.pop(key, None)
+
+
+def password_tag(password_hash: str) -> str:
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
+def tag_matches(expected: str, given: str) -> bool:
+    return bool(expected and given and hmac.compare_digest(expected, given))
+
+
+def make_reset_token(secret_key: str, user_id: int, password_hash: str) -> str:
+    return URLSafeTimedSerializer(secret_key, salt="pw-reset").dumps({"uid": int(user_id), "ph": password_tag(password_hash)})
+
+
+def parse_reset_token(secret_key: str, token: str, max_age: int = 3600) -> tuple[int, str] | None:
+    try:
+        data = URLSafeTimedSerializer(secret_key, salt="pw-reset").loads(token, max_age=max_age)
+    except (BadSignature, SignatureExpired, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("uid"), int) or not isinstance(data.get("ph"), str):
+        return None
+    return data["uid"], data["ph"]
+
+
+def make_verify_token(secret_key: str, user_id: int, email: str) -> str:
+    return URLSafeTimedSerializer(secret_key, salt="email-verify").dumps({"uid": int(user_id), "em": normalize_email(email)})
+
+
+def parse_verify_token(secret_key: str, token: str, max_age: int = 7 * 86400) -> tuple[int, str] | None:
+    try:
+        data = URLSafeTimedSerializer(secret_key, salt="email-verify").loads(token, max_age=max_age)
+    except (BadSignature, SignatureExpired, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("uid"), int) or not isinstance(data.get("em"), str):
+        return None
+    return data["uid"], data["em"]
+

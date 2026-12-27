@@ -1,0 +1,32 @@
+{% extends "base.html" %}{% block title %}Счёт для юрлиц — ANSYS REPORT{% endblock %}{% block body %}
+<h1>Счёт и КП для юридических лиц</h1>
+<p class="sub">Оплата по безналичному расчёту с закрывающими документами. Заявка сразу поступает в CRM — менеджер свяжется, согласует условия и выставит счёт.</p>
+{% if sent %}
+<div class="card" style="max-width:680px">
+<div class="okbox"><b>Заявка принята{% if req_id %} (№{{ req_id }}){% endif %}.</b> Мы получили реквизиты и свяжемся с вами в ближайшее рабочее время.</div>
+<p class="muted">После подтверждения оплаты генерации будут начислены на ваш аккаунт в личном кабинете.</p>
+<p>{% if user %}<a class="btn" href="/cabinet">В личный кабинет</a>{% else %}<a class="btn" href="/">На главную</a>{% endif %} <a class="btn light" href="/invoice">Новая заявка</a></p>
+</div>
+{% else %}
+<form class="card" method="post" action="/invoice" style="max-width:720px"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="generation_id" value="{{ f.generation_id or '' }}">
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<label>Тариф или пакет</label>
+<select name="plan" required>
+{% for p in plans %}<option value="{{ p.value }}" {{ 'selected' if f.plan == p.value }}>{{ p.label }}</option>{% endfor %}
+</select>
+<div class="grid">
+<div><label>Организация / ИП *</label><input type="text" name="company" value="{{ f.company or '' }}" placeholder="ООО «Пример»" required></div>
+<div><label>Контактное лицо</label><input type="text" name="contact_name" value="{{ f.contact_name or '' }}" placeholder="Иван Иванов"></div>
+<div><label>ИНН * (10 или 12 цифр)</label><input type="text" name="inn" inputmode="numeric" value="{{ f.inn or '' }}" placeholder="7700000000" required></div>
+<div><label>КПП (9 цифр, для ООО)</label><input type="text" name="kpp" inputmode="numeric" value="{{ f.kpp or '' }}" placeholder="770001001"></div>
+<div><label>Почта для счёта *</label><input type="email" name="email" value="{{ f.email or '' }}" required></div>
+<div><label>Телефон</label><input type="text" name="phone" inputmode="tel" value="{{ f.phone or '' }}" placeholder="+7 900 000-00-00"></div>
+</div>
+<label>Комментарий (объект, нужно ли КП или договор)</label>
+<textarea name="comment" style="min-height:110px" placeholder="Например: РВС-5000, нужен счёт и акт, оплата по договору">{{ f.comment or '' }}</textarea>
+<input type="text" name="website" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px" aria-hidden="true">
+<p class="note">Запрос не обязывает к оплате. Отправляя форму, вы соглашаетесь с <a href="/privacy">политикой конфиденциальности</a>.</p>
+<p><button class="btn">Запросить счёт / КП</button> {% if user %}<a class="btn light" href="/packs">К пакетам</a>{% endif %}</p>
+</form>
+{% endif %}
+{% endblock %}

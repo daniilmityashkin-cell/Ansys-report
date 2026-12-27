@@ -1,3 +1,31 @@
-{% extends "base.html" %}{% block body %}
+{% extends "base.html" %}{% block title %}Политика конфиденциальности — ANSYS REPORT{% endblock %}{% block body %}
 <h1>Политика обработки персональных данных</h1>
-<div class="card"><p class="muted">Шаблон. Перед запуском сайта текст должен быть подготовлен юристом ООО: оператор, цели, состав данных (почта, история генераций), сроки хранения, права пользователя, контакты.</p></div>{% endblock %}
+<p class="sub">Шаблон политики по 152-ФЗ. Перед запуском приёма реальных оплат и массовой регистрации текст должен быть проверен юристом.</p>
+
+<div class="card">
+<h2>1. Оператор персональных данных</h2>
+{% if st.legal_name %}
+<div class="kv">
+<span>Оператор</span><span>{{ st.legal_name }}</span>
+{% if st.legal_inn %}<span>ИНН</span><span>{{ st.legal_inn }}</span>{% endif %}
+{% if st.legal_ogrn %}<span>ОГРН / ОГРНИП</span><span>{{ st.legal_ogrn }}</span>{% endif %}
+{% if st.legal_address %}<span>Адрес</span><span>{{ st.legal_address }}</span>{% endif %}
+{% if st.contact_email %}<span>Контакты</span><span>{{ st.contact_email }}</span>{% endif %}
+</div>
+{% else %}
+<p class="muted">Пилотный режим: сведения об операторе подставляются из переменных окружения <code>ASR_LEGAL_NAME</code>, <code>ASR_LEGAL_INN</code>, <code>ASR_LEGAL_OGRN</code>, <code>ASR_LEGAL_ADDRESS</code>, <code>ASR_CONTACT_EMAIL</code>.</p>
+{% endif %}
+</div>
+
+<div class="card">
+<h2>2. Какие данные обрабатываются</h2>
+<p>Адрес электронной почты, хэш пароля (argon2), IP-адрес при регистрации, история заказов и загруженных файлов, контактные данные и реквизиты организации из форм заявок и запросов счетов (B2B), а также технические журналы и cookie сессии.</p>
+<h2>3. Цели обработки</h2>
+<p>Предоставление доступа к личному кабинету, выполнение автоматических расчётов и формирование отчётов, восстановление доступа к аккаунту, выставление счетов и связь по заявкам пользователя.</p>
+<h2>4. Сроки хранения</h2>
+<p>Промежуточные файлы моделей и 3D-просмотра удаляются автоматически через {% if st.retention_days > 0 %}{{ st.retention_days }} дн.{% else %}установленный администратором срок{% endif %}, временные сборки студии — через {% if st.studio_ttl_hours > 0 %}{{ st.studio_ttl_hours }} ч.{% else %}установленный срок{% endif %}. Данные аккаунта хранятся до его удаления по запросу пользователя.</p>
+<h2>5. Права пользователя</h2>
+<p>Вы можете запросить уточнение или удаление своих персональных данных, написав по контактному адресу оператора{% if st.contact_email %}: <a href="mailto:{{ st.contact_email }}">{{ st.contact_email }}</a>{% endif %}.</p>
+</div>
+<p class="muted"><a href="/offer">Публичная оферта и инженерная оговорка</a></p>
+{% endblock %}

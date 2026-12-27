@@ -31,6 +31,8 @@ class User(Base):
     crm_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
     company: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    email_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
+    email_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     generations: Mapped[list["Generation"]] = relationship(back_populates="user")
 
     @property
@@ -83,3 +85,26 @@ class Event(Base):
     path: Mapped[str | None] = mapped_column(String(300), nullable=True)
     meta: Mapped[str] = mapped_column(Text, default="{}")
     sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True, index=True)   # отправлено в CRM (crm_sync)
+
+
+class InvoiceRequest(Base):
+    """Запрос счёта / КП для юридических лиц (B2B)."""
+    __tablename__ = "invoice_requests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created: Mapped[dt.datetime] = mapped_column(DateTime, default=now, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="new", index=True)              # new | invoiced | paid | canceled
+    kind: Mapped[str] = mapped_column(String(20), default="pack")                           # generation | pack | custom
+    qty: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    amount_rub: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generation_id: Mapped[int | None] = mapped_column(ForeignKey("generations.id"), nullable=True)
+    company: Mapped[str] = mapped_column(String(200))
+    inn: Mapped[str] = mapped_column(String(20), default="")
+    kpp: Mapped[str] = mapped_column(String(20), default="")
+    contact_name: Mapped[str] = mapped_column(String(200), default="")
+    email: Mapped[str] = mapped_column(String(254), default="")
+    phone: Mapped[str] = mapped_column(String(40), default="")
+    comment: Mapped[str] = mapped_column(Text, default="")
+    admin_note: Mapped[str] = mapped_column(Text, default="")
+    credited: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
+

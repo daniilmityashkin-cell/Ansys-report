@@ -17,7 +17,10 @@ SITE_LABELS = {"register": "Зарегистрировался на сайте",
                "pay_start": "Нажал «Собрать отчёт» (заказ №{generation})", "pack_start": "Выбрал пакет {qty} генераций ({amount} ₽)",
                "paid": "Оплата {amount} ₽: {what} ({provider}{method})", "files_ready": "Модель и файлы подготовлены, заказ №{generation} в очереди на расчёт", "job_done": "Технический отчёт готов (заказ №{generation})",
                "job_error": "Ошибка расчёта (заказ №{generation}): {error}", "download": "Скачал файлы (заказ №{generation})",
-               "agent": "Помощник Ansys: {stage} (заказ №{generation})", "credits": "Выданы генерации: {qty}", "lead": "Заявка с сайта"}
+               "agent": "Помощник Ansys: {stage} (заказ №{generation})", "credits": "Выданы генерации: {qty}",
+               "credit_refund": "Возврат генерации при ошибке (заказ №{generation})",
+               "password_reset_request": "Запросил сброс пароля", "password_reset": "Сбросил пароль",
+               "email_verified": "Подтвердил почту", "lead": "Заявка с сайта"}
 # какой этап сделки означает действие клиента
 STAGE_BY_KIND = {"generation": "Замеры загружены", "loads": "Готовит расчёт", "report_data": "Готовит расчёт", "pay_start": "Ожидает оплаты",
                  "pack_start": "Ожидает оплаты", "paid": "Оплачено", "job_done": WON}
@@ -215,6 +218,12 @@ def handle_lead(db, lead: dict, notifier, st, visitor: str | None = None, at=Non
         raise ValueError("Нужна почта или телефон")
     c, created = upsert_contact(db, user, visitor)
     d, new_deal = open_deal(db, c)
+    try:
+        lead_amount = int(lead.get("amount") or 0)
+    except (TypeError, ValueError):
+        lead_amount = 0
+    if lead_amount > 0 and not d.amount:
+        d.amount = lead_amount
     form = lead.get("form") or "форма на сайте"
     activity(db, c, d, "site", f"Заявка ({form}){': ' + lead['message'] if lead.get('message') else ''}" + (f" · страница {user['landing']}" if user["landing"] else ""), at=at)
     if created or new_deal:

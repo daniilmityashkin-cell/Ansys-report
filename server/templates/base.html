@@ -8,7 +8,7 @@
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn">Выйти ({{ user.email }})</button></form>
 {% else %}<a href="/login">Войти</a><a href="/register">Регистрация</a>{% endif %}</nav>
 <main>{% block body %}{% endblock %}</main>
-<footer class="foot"><span>© ANSYS REPORT</span><a href="/privacy">Конфиденциальность</a></footer>
+<footer class="foot"><span>© ANSYS REPORT</span><a href="/invoice">Юрлицам (счёт)</a><a href="/offer">Оферта</a><a href="/privacy">Конфиденциальность</a></footer>
 <script>
 // показать/скрыть пароль
 document.querySelectorAll(".pw button").forEach(function(b){b.addEventListener("click",function(){

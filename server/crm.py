@@ -14,15 +14,19 @@ from urllib.parse import urlparse
 
 from fastapi import Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from sqlalchemy import func, select, true
+from sqlalchemy import func, select, true, update
 
-from .models import Event, Generation, Payment, User, now
+from .cleanup import cleanup_data_dir, disk_usage
+from .models import Event, Generation, InvoiceRequest, Payment, User, now
 
 # названия событий в ленте
 KINDS = {"visit": "Визит на сайт", "register": "Регистрация", "login": "Вход", "generation": "Создал заказ (замеры)",
          "loads": "Задал нагрузки", "report_data": "Заполнил данные отчёта", "pay_start": "Нажал «Собрать отчёт» / оплату",
          "paid": "Оплата прошла", "pack_start": "Выбрал пакет", "files_ready": "Модель подготовлена, в очереди на расчёт", "job_done": "Технический отчёт готов", "job_error": "Ошибка расчёта",
-         "download": "Скачал файлы", "agent": "Помощник Ansys", "credits": "Выданы генерации (вручную)", "lead": "Заявка с сайта"}
+         "download": "Скачал файлы", "agent": "Помощник Ansys", "credits": "Выданы генерации (вручную)",
+         "credit_refund": "Возврат генерации при ошибке", "password_reset_request": "Запросил сброс пароля",
+         "password_reset": "Сбросил пароль", "email_verified": "Подтвердил почту", "disk_cleanup": "Очистка диска",
+         "lead": "Заявка с сайта"}
 STATUSES = ["Новый", "В работе", "Клиент", "Постоянный", "Отказ"]
 SEARCH = {"yandex": "Яндекс", "google": "Google", "mail.ru": "Mail.ru", "bing": "Bing", "duckduckgo": "DuckDuckGo"}
 SOCIAL = {"vk.com": "ВКонтакте", "t.me": "Telegram", "telegram": "Telegram", "ok.ru": "Одноклассники", "dzen.ru": "Дзен",
@@ -241,7 +245,79 @@ def install(app, Session, current_user, templates, csrf_token, csrf_ok, settings
             if not u:
                 return deny(request)
             p = p if p in PERIODS else "30"
-            return page(request, "dashboard.html", u, d=dashboard(db, p), period=p, tab="home")
+            open_invoices = db.scalar(select(func.count()).select_from(InvoiceRequest).where(InvoiceRequest.status == "new")) or 0
+            return page(
+                request, "dashboard.html", u, d=dashboard(db, p), period=p, tab="home",
+                disk=disk_usage(st.data_dir), open_invoices=open_invoices,
+                cleaned=request.query_params.get("cleaned", ""), removed=request.query_params.get("removed", ""),
+            )
+
+    @app.post("/admin/cleanup")
+    def admin_cleanup(request: Request, csrf: str = Form("")):
+        if not csrf_ok(request.session, csrf):
+            return HTMLResponse("Сессия устарела. Обновите страницу.", status_code=400)
+        with Session() as db:
+            u = admin(request, db)
+            if not u:
+                return deny(request)
+            res = cleanup_data_dir(Session, st)
+            removed = res["studio_dirs"] + res["result_dirs"] + res["preview_dirs"] + res["report_dirs"] + res["orphan_dirs"]
+            freed_mb = f"{res['freed_bytes'] / (1024 * 1024):.1f}"
+            log(db, "disk_cleanup", user_id=u.id, by=u.email, freed_mb=freed_mb, removed=removed)
+        return RedirectResponse(f"/admin?cleaned={freed_mb}&removed={removed}", status_code=303)
+
+    @app.get("/admin/invoices", response_class=HTMLResponse)
+    def admin_invoices(request: Request, s: str = ""):
+        with Session() as db:
+            u = admin(request, db)
+            if not u:
+                return deny(request)
+            q = (
+                select(InvoiceRequest, User.email)
+                .join(User, User.id == InvoiceRequest.user_id, isouter=True)
+                .order_by(InvoiceRequest.id.desc())
+            )
+            if s in ("new", "invoiced", "paid", "canceled"):
+                q = q.where(InvoiceRequest.status == s)
+            rows = db.execute(q.limit(500)).all()
+            return page(request, "invoices.html", u, rows=rows, s=s, tab="invoices")
+
+    @app.post("/admin/invoices/{req_id}")
+    def admin_invoice_save(
+        request: Request,
+        req_id: int,
+        csrf: str = Form(""),
+        status: str = Form(""),
+        admin_note: str = Form(""),
+        grant_credits: str = Form(""),
+    ):
+        if not csrf_ok(request.session, csrf):
+            return HTMLResponse("Сессия устарела. Обновите страницу.", status_code=400)
+        with Session() as db:
+            u = admin(request, db)
+            if not u:
+                return deny(request)
+            ir = db.get(InvoiceRequest, req_id)
+            if not ir:
+                return HTMLResponse("Не найдено", status_code=404)
+            if status in ("new", "invoiced", "paid", "canceled"):
+                ir.status = status
+            ir.admin_note = admin_note.strip()[:2000]
+            if grant_credits == "1" and ir.user_id and (ir.qty or 0) > 0:
+                res = db.execute(
+                    update(InvoiceRequest)
+                    .where(InvoiceRequest.id == ir.id, (InvoiceRequest.credited.is_(None) | InvoiceRequest.credited.is_(False)))
+                    .values(credited=True)
+                )
+                if res.rowcount == 1:
+                    db.execute(
+                        update(User)
+                        .where(User.id == ir.user_id)
+                        .values(credits=func.coalesce(User.credits, 0) + int(ir.qty))
+                    )
+                    log(db, "credits", user_id=ir.user_id, commit=False, qty=int(ir.qty), by=u.email, invoice_request=ir.id)
+            db.commit()
+        return RedirectResponse("/admin/invoices", status_code=303)
 
     @app.get("/admin/clients", response_class=HTMLResponse)
     def admin_clients(request: Request, q: str = "", s: str = "", src: str = ""):

@@ -42,7 +42,8 @@
 <div class="card"><h2>Пакеты генераций</h2><div class="big">от {{ min_unit|rub }} ₽ <small>за генерацию</small></div>
 <ul>{% for n, price in st.packs.items() %}<li>{{ n }} генераций — {{ price|rub }} ₽</li>{% endfor %}</ul>
 <a class="btn light" href="{% if user %}/packs{% else %}/register{% endif %}">Выбрать пакет</a></div>
-</div></section>
+</div>
+<p class="muted" style="text-align:center;margin:16px 0 0">Для юридических лиц и ИП: <a href="/invoice">оплата по счёту и запрос КП</a>.</p></section>
 
 <section class="cta"><h2>Проверьте свои замеры за минуту</h2><p>Регистрация и первая проверка бесплатны.</p>
 {% if user %}<a class="btn" href="/studio">Новая генерация</a>{% else %}<a class="btn" href="/register">Создать аккаунт</a>{% endif %}</section>

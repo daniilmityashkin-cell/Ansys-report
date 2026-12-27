@@ -1,5 +1,14 @@
 {% extends "base.html" %}{% block body %}
 <h1>Личный кабинет</h1>
+{% if verified_ok %}<div class="okbox">Почта подтверждена.</div>{% endif %}
+{% if verify_sent %}<div class="okbox">Письмо со ссылкой подтверждения отправлено на <b>{{ user.email }}</b>.</div>{% endif %}
+{% if verify_wait %}<div class="note">Письмо уже отправлялось недавно. Подождите несколько минут и проверьте папку «Спам».</div>{% endif %}
+{% if not user.email_verified and (mailer_configured or st.require_verified_email) %}
+<div class="note" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:space-between">
+<span>Почта <b>{{ user.email }}</b> ещё не подтверждена{% if st.require_verified_email %} — это нужно перед запуском расчёта{% endif %}.</span>
+<form method="post" action="/verify-email/resend" style="margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn light" style="padding:7px 14px;font-size:13px">Отправить письмо ещё раз</button></form>
+</div>
+{% endif %}
 <p class="sub">Осталось генераций в пакетах: <b>{% if unlimited %}∞ (безлимитный аккаунт){% else %}{{ user.credit_count }}{% endif %}</b> · <a href="/packs">купить пакет</a></p>
 <p><a class="btn" href="/studio">Новая генерация</a></p>
 <div class="card">{% if gens %}<table><tr><th>№</th><th>Название</th><th>Дата</th><th>Статус</th></tr>

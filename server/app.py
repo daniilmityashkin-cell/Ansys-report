@@ -20,9 +20,12 @@ from sqlalchemy import select, func, update
 
 from .config import Settings
 from .db import make_session_factory
-from .models import User, Generation, Payment, now
+from .models import User, Generation, Payment, InvoiceRequest, now
 from .auth import (hash_password, verify_password, normalize_email, valid_email, csrf_token, csrf_ok, LoginLimiter,
-                   canonical_email, is_disposable)
+                   canonical_email, is_disposable, make_reset_token, parse_reset_token, make_verify_token,
+                   parse_verify_token, password_tag, tag_matches)
+from .cleanup import cleanup_data_dir
+from .mailer import Mailer
 from .fingerprint import data_key
 from .loadsinput import DEFAULTS, SNOW, WIND, TERRAINS
 from ansys_report import report_input as RI
@@ -48,11 +51,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(SessionMiddleware, secret_key=st.secret_key, https_only=st.https_only, same_site="lax", max_age=14 * 86400)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=str(HERE / "templates"))
-    templates.env.globals["asset_v"] = max((HERE / "static" / name).stat().st_mtime_ns for name in ("style.css", "redsun.css", "motion.js", "model-controls.js", "loads3d.js", "viewer3d.js", "structure3d.js", "studio.js", "model-runtime.js", "model-loader.js", "model-inspector.js", "tank-particles.js", "industry-particles.js"))    # сброс кэша стилей при обновлении
+    templates.env.globals["asset_v"] = max((HERE / "static" / name).stat().st_mtime_ns for name in ("style.css", "admin.css", "redsun.css", "motion.js", "model-controls.js", "loads3d.js", "viewer3d.js", "structure3d.js", "studio.js", "model-runtime.js", "model-loader.js", "model-inspector.js", "tank-particles.js", "industry-particles.js"))    # сброс кэша стилей при обновлении
     templates.env.filters["rub"] = lambda n: f"{int(n):,}".replace(",", "\u00a0")       # 12000 -> 12 000
     templates.env.globals["min_unit"] = min((p // n for n, p in st.packs.items()), default=0)    # самая низкая цена генерации в пакетах
     limiter = LoginLimiter()
     ip_limiter = LoginLimiter(limit=20, window=300.0)
+    reset_limiter = LoginLimiter(limit=5, window=600.0)
+    reset_ip_limiter = LoginLimiter(limit=10, window=600.0)
+    verify_limiter = LoginLimiter(limit=3, window=600.0)
+    mailer = Mailer(st)
+    app.state.mailer, app.state.mail_outbox = mailer, mailer.outbox
     q_thread_lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -206,10 +214,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with Session() as db:
             return render(request, "index.html", current_user(request, db))
 
+    def _site_origin(request: Request) -> str:
+        return (st.public_url or st.base_url or str(request.base_url)).rstrip("/")
+
+    def _send_verify_email(u: User, request: Request) -> bool:
+        tok = make_verify_token(st.secret_key, u.id, u.email)
+        link = f"{_site_origin(request)}/verify-email/{tok}"
+        return mailer.send(
+            u.email,
+            "Подтвердите почту — ANSYS REPORT",
+            f"Здравствуйте!\n\nЧтобы подтвердить адрес электронной почты в ANSYS REPORT, перейдите по ссылке:\n{link}\n\n"
+            "Ссылка действует 7 дней. Если вы не регистрировались, просто проигнорируйте это письмо.\n\nANSYS REPORT",
+        )
+
     @app.get("/privacy", response_class=HTMLResponse)
     def privacy(request: Request):
         with Session() as db:
             return render(request, "privacy.html", current_user(request, db))
+
+    @app.get("/offer", response_class=HTMLResponse)
+    def offer(request: Request):
+        with Session() as db:
+            return render(request, "offer.html", current_user(request, db))
 
     # --- регистрация / вход ---
     @app.get("/register", response_class=HTMLResponse)
@@ -244,6 +270,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             crm.apply_source(u, request)
             db.add(u)
             db.commit()
+            _send_verify_email(u, request)
             keep = keep_tracking(request)
             request.session.clear()
             request.session.update(keep)
@@ -253,7 +280,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/login", response_class=HTMLResponse)
     def login_form(request: Request):
-        return render(request, "login.html")
+        return render(
+            request,
+            "login.html",
+            reset_ok=request.query_params.get("reset") == "1",
+            verified_ok=request.query_params.get("verified") == "1",
+        )
 
     @app.post("/login")
     def login(request: Request, email: str = Form(""), password: str = Form(""), csrf: str = Form("")):
@@ -288,6 +320,241 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request.session.clear()
         return RedirectResponse("/", status_code=303)
 
+    # --- сброс пароля и подтверждение почты ---
+    @app.get("/forgot", response_class=HTMLResponse)
+    def forgot_form(request: Request):
+        with Session() as db:
+            return render(request, "forgot.html", current_user(request, db))
+
+    @app.post("/forgot", response_class=HTMLResponse)
+    def forgot_submit(request: Request, email: str = Form(""), csrf: str = Form("")):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        email = normalize_email(email)
+        if not valid_email(email):
+            return render(request, "forgot.html", error="Введите корректный адрес почты.", email=email, status_code=400)
+        ip = client_ip(request) or "-"
+        if reset_limiter.blocked(email) or reset_ip_limiter.blocked(ip):
+            return render(request, "forgot.html", error="Слишком много запросов. Подождите 10 минут.", email=email, status_code=429)
+        reset_limiter.fail(email)
+        reset_ip_limiter.fail(ip)
+        with Session() as db:
+            u = db.scalar(select(User).where(User.email == email))
+            if u:
+                tok = make_reset_token(st.secret_key, u.id, u.password_hash)
+                link = f"{_site_origin(request)}/reset/{tok}"
+                mailer.send(
+                    u.email,
+                    "Сброс пароля — ANSYS REPORT",
+                    f"Здравствуйте!\n\nЧтобы задать новый пароль для аккаунта {u.email}, перейдите по ссылке:\n{link}\n\n"
+                    "Ссылка действует 1 час и работает один раз. Если вы не запрашивали сброс, просто проигнорируйте это письмо.\n\nANSYS REPORT",
+                )
+                crm.log(db, "password_reset_request", user_id=u.id, request=request, path="/forgot")
+        return render(request, "forgot.html", sent=True, email=email, mailer_configured=mailer.configured)
+
+    @app.get("/reset/{token}", response_class=HTMLResponse)
+    def reset_form(request: Request, token: str):
+        parsed = parse_reset_token(st.secret_key, token)
+        if not parsed:
+            return render(request, "reset.html", invalid=True, status_code=400)
+        uid, ph = parsed
+        with Session() as db:
+            u = db.get(User, uid)
+            if not u or not tag_matches(password_tag(u.password_hash), ph):
+                return render(request, "reset.html", invalid=True, status_code=400)
+            return render(request, "reset.html", token=token, email=u.email)
+
+    @app.post("/reset/{token}", response_class=HTMLResponse)
+    def reset_submit(request: Request, token: str, password: str = Form(""), password2: str = Form(""), csrf: str = Form("")):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        parsed = parse_reset_token(st.secret_key, token)
+        if not parsed:
+            return render(request, "reset.html", invalid=True, status_code=400)
+        uid, ph = parsed
+        with Session() as db:
+            u = db.get(User, uid)
+            if not u or not tag_matches(password_tag(u.password_hash), ph):
+                return render(request, "reset.html", invalid=True, status_code=400)
+            if len(password) < 8:
+                return render(request, "reset.html", token=token, email=u.email, error="Пароль должен быть не короче 8 символов.", status_code=400)
+            if password != password2:
+                return render(request, "reset.html", token=token, email=u.email, error="Пароли не совпадают.", status_code=400)
+            u.password_hash = hash_password(password)
+            if not u.email_verified:
+                u.email_verified = True
+                u.email_verified_at = now()
+            ip = client_ip(request) or "-"
+            limiter.ok(f"{ip}|{u.email}")
+            crm.log(db, "password_reset", user_id=u.id, request=request, path="/reset", commit=False)
+            db.commit()
+        return RedirectResponse("/login?reset=1", status_code=303)
+
+    @app.get("/verify-email/{token}")
+    def verify_email(request: Request, token: str):
+        parsed = parse_verify_token(st.secret_key, token)
+        if not parsed:
+            with Session() as db:
+                return render(request, "login.html", current_user(request, db), error="Ссылка подтверждения недействительна или устарела.", status_code=400)
+        uid, em = parsed
+        with Session() as db:
+            u = db.get(User, uid)
+            if not u or normalize_email(u.email) != em:
+                return render(request, "login.html", current_user(request, db), error="Ссылка подтверждения недействительна или устарела.", status_code=400)
+            if not u.email_verified:
+                u.email_verified = True
+                u.email_verified_at = now()
+                crm.log(db, "email_verified", user_id=u.id, request=request, path="/verify-email", commit=False)
+                db.commit()
+            same_user = request.session.get("uid") == u.id
+        return RedirectResponse("/cabinet?verified=1" if same_user else "/login?verified=1", status_code=303)
+
+    @app.post("/verify-email/resend")
+    def verify_email_resend(request: Request, csrf: str = Form("")):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        with Session() as db:
+            u = current_user(request, db)
+            if not u:
+                return RedirectResponse("/login", status_code=303)
+            if u.email_verified:
+                return RedirectResponse("/cabinet?verified=1", status_code=303)
+            key = str(u.id)
+            if verify_limiter.blocked(key):
+                return RedirectResponse("/cabinet?verify_wait=1", status_code=303)
+            verify_limiter.fail(key)
+            _send_verify_email(u, request)
+        return RedirectResponse("/cabinet?verify_sent=1", status_code=303)
+
+    # --- запрос счёта / КП для юрлиц (B2B) ---
+    def _invoice_plans() -> list[dict]:
+        plans = [{"value": "generation", "label": f"Разовая генерация — {st.price_generation_rub:,}".replace(",", "\u00a0") + " ₽", "kind": "generation", "qty": 1, "amount": st.price_generation_rub}]
+        for n, price in st.packs.items():
+            plans.append({"value": f"pack:{n}", "label": f"Пакет {n} генераций — {price:,}".replace(",", "\u00a0") + " ₽", "kind": "pack", "qty": int(n), "amount": int(price)})
+        plans.append({"value": "custom", "label": "Индивидуальный объём / договор / КП", "kind": "custom", "qty": None, "amount": None})
+        return plans
+
+    @app.get("/invoice", response_class=HTMLResponse)
+    def invoice_form(request: Request, pack: str = "", g: str = ""):
+        plans = _invoice_plans()
+        default_plan = f"pack:{pack}" if pack.isdigit() and int(pack) in st.packs else ("generation" if g.isdigit() else (f"pack:{next(iter(st.packs))}" if st.packs else "generation"))
+        with Session() as db:
+            u = current_user(request, db)
+            gid_val = ""
+            if u and g.isdigit():
+                gen = db.get(Generation, int(g))
+                if gen and gen.user_id == u.id:
+                    gid_val = str(gen.id)
+            form_data = {
+                "plan": default_plan,
+                "generation_id": gid_val,
+                "company": (u.company or "") if u else "",
+                "inn": "",
+                "kpp": "",
+                "contact_name": "",
+                "email": u.email if u else "",
+                "phone": (u.phone or "") if u else "",
+                "comment": "",
+            }
+            return render(
+                request, "invoice.html", u, plans=plans, f=form_data,
+                sent=request.query_params.get("sent") == "1",
+                req_id=request.query_params.get("req", "")[:12],
+            )
+
+    @app.post("/invoice", response_class=HTMLResponse)
+    def invoice_submit(
+        request: Request,
+        csrf: str = Form(""),
+        plan: str = Form(""),
+        generation_id: str = Form(""),
+        company: str = Form(""),
+        inn: str = Form(""),
+        kpp: str = Form(""),
+        contact_name: str = Form(""),
+        email: str = Form(""),
+        phone: str = Form(""),
+        comment: str = Form(""),
+        website: str = Form(""),
+    ):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        if website or request.session.get("invoices", 0) >= 5:
+            return RedirectResponse("/invoice?sent=1", status_code=303)
+        plans = _invoice_plans()
+        plan_map = {p["value"]: p for p in plans}
+        company_clean = company.strip()[:200]
+        inn_clean = re.sub(r"\s+", "", inn)
+        kpp_clean = re.sub(r"\s+", "", kpp)
+        email_clean = normalize_email(email)[:254]
+        phone_clean = phone.strip()[:40]
+        name_clean = contact_name.strip()[:200]
+        comment_clean = comment.strip()[:2000]
+        form_data = {
+            "plan": plan, "generation_id": generation_id.strip(), "company": company_clean, "inn": inn_clean,
+            "kpp": kpp_clean, "contact_name": name_clean, "email": email_clean, "phone": phone_clean, "comment": comment_clean,
+        }
+        err = ""
+        if len(company_clean) < 2:
+            err = "Укажите наименование организации или ИП."
+        elif not re.fullmatch(r"\d{10}|\d{12}", inn_clean):
+            err = "ИНН должен содержать 10 цифр (юрлицо) или 12 цифр (ИП)."
+        elif kpp_clean and not re.fullmatch(r"\d{9}", kpp_clean):
+            err = "КПП должен содержать 9 цифр (или оставьте поле пустым для ИП)."
+        elif not valid_email(email_clean):
+            err = "Введите корректный адрес электронной почты для отправки счёта."
+        elif plan not in plan_map:
+            err = "Выберите тариф или пакет генераций."
+        with Session() as db:
+            u = current_user(request, db)
+            if err:
+                return render(request, "invoice.html", u, plans=plans, f=form_data, error=err, status_code=400)
+            chosen = plan_map[plan]
+            gid_int = None
+            if u and generation_id.strip().isdigit():
+                gen = db.get(Generation, int(generation_id.strip()))
+                if gen and gen.user_id == u.id:
+                    gid_int = gen.id
+            ir = InvoiceRequest(
+                user_id=u.id if u else None,
+                status="new",
+                kind=chosen["kind"],
+                qty=chosen["qty"],
+                amount_rub=chosen["amount"],
+                generation_id=gid_int,
+                company=company_clean,
+                inn=inn_clean,
+                kpp=kpp_clean,
+                contact_name=name_clean,
+                email=email_clean,
+                phone=phone_clean,
+                comment=comment_clean,
+            )
+            db.add(ir)
+            db.flush()
+            if u:
+                if not u.company:
+                    u.company = company_clean
+                if phone_clean and not u.phone:
+                    u.phone = phone_clean
+            src = request.session.get("src") or {}
+            msg = f"Запрос счёта/КП: {chosen['label']}; ИНН {inn_clean}" + (f", КПП {kpp_clean}" if kpp_clean else "") + (f" · {comment_clean}" if comment_clean else "")
+            crm.log(
+                db, "lead", user_id=u.id if u else None, request=request, path="/invoice", commit=False,
+                form="счёт для юрлиц (B2B)", company=company_clean, name=name_clean, email=email_clean, phone=phone_clean,
+                inn=inn_clean, kpp=kpp_clean, plan=chosen["label"], qty=chosen["qty"], amount=chosen["amount"],
+                invoice_request=ir.id, message=msg, utm_source=src.get("source"), utm_medium=src.get("medium"),
+                utm_campaign=src.get("campaign"), referrer=src.get("referrer"),
+            )
+            db.commit()
+            req_id = ir.id
+        request.session["invoices"] = request.session.get("invoices", 0) + 1
+        return RedirectResponse(f"/invoice?sent=1&req={req_id}", status_code=303)
+
     # --- кабинет ---
     @app.get("/cabinet", response_class=HTMLResponse)
     def cabinet(request: Request):
@@ -296,7 +563,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not u:
                 return RedirectResponse("/login", status_code=303)
             gens = db.scalars(select(Generation).where(Generation.user_id == u.id).order_by(Generation.id.desc())).all()
-            return render(request, "cabinet.html", u, gens=gens, unlimited=is_unlimited(u))
+            return render(
+                request, "cabinet.html", u, gens=gens, unlimited=is_unlimited(u),
+                mailer_configured=mailer.configured,
+                verified_ok=request.query_params.get("verified") == "1",
+                verify_sent=request.query_params.get("verify_sent") == "1",
+                verify_wait=request.query_params.get("verify_wait") == "1",
+            )
 
     @app.get("/new")
     def new_form():
@@ -862,6 +1135,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mode, _ = pay_mode(db, u, g)
             if mode == "blocked":
                 return RedirectResponse(f"/g/{g.id}", status_code=303)
+            if st.require_verified_email and not u.email_verified:
+                return RedirectResponse(f"/g/{g.id}?verify_needed=1", status_code=303)
             if (gen_dir(g.id) / "loads_input.json").exists() and RI.missing(_report_data(g.id)):     # отчёт не собирается без данных заказчика
                 return RedirectResponse(f"/g/{g.id}#report", status_code=303)
             if mode in ("credit", "free", "unlimited"):         # из пакета, первая бесплатная и безлимитный аккаунт - без платежа
@@ -1217,6 +1492,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             threading.Thread(target=loop, daemon=True, name="crm-sync").start()
         return stop
     app.state.start_crm_sync = start_crm_sync
+
+    def start_cleanup(interval_s: float = 6 * 3600):
+        """Фоновая очистка устаревших временных файлов (studio, preview, result)."""
+        stop = threading.Event()
+
+        def loop():
+            while not stop.wait(interval_s):
+                try:
+                    cleanup_data_dir(Session, st)
+                except Exception:   # noqa: BLE001
+                    pass
+        threading.Thread(target=loop, daemon=True, name="disk-cleanup").start()
+        return stop
+
+    app.state.cleanup_disk = lambda dry_run=False: cleanup_data_dir(Session, st, dry_run=dry_run)
+    app.state.start_cleanup = start_cleanup
 
     @app.post("/lead")
     def lead_form(request: Request, csrf: str = Form(""), name: str = Form(""), phone: str = Form(""), email: str = Form(""),

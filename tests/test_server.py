@@ -848,3 +848,189 @@ def test_agent_upload_accepts_pdf(site):
     assert TestClient(site).post(f"/agent/{gid}/upload?t={job['t']}", files={"file": ("report.pdf", b"%PDF-1.4")}).status_code == 200
     assert "report.pdf" in c.get(f"{gen}/agent.json").json()["files"]
 
+
+def test_password_reset_flow_and_single_use(tmp_path):
+    """Сброс пароля: анти-перебор, одноразовая ссылка, обновление пароля и локальный лог без SMTP."""
+    app = create_app(Settings(data_dir=tmp_path / "s1", inline_jobs=True, secret_key="r" * 32, mail_inline=True))
+    c = TestClient(app)
+    assert register(c, email="rst@example.com", password="old password 123").status_code == 303
+    app.state.mail_outbox.clear()
+
+    # неизвестная почта — тот же ответ 200, писем нет
+    r_unknown = c.post("/forgot", data={"email": "nobody@example.com", "csrf": csrf_of(c, "/forgot")})
+    assert r_unknown.status_code == 200 and "Если аккаунт" in r_unknown.text
+    assert app.state.mail_outbox == []
+
+    # существующая почта — ссылка попадает в outbox
+    r_ok = c.post("/forgot", data={"email": "rst@example.com", "csrf": csrf_of(c, "/forgot")})
+    assert r_ok.status_code == 200 and len(app.state.mail_outbox) == 1
+    body = app.state.mail_outbox[0][2]
+    reset_path = re.search(r"(/reset/[^\s]+)", body).group(1)
+
+    c2 = TestClient(app)
+    assert c2.get(reset_path).status_code == 200
+    tok = csrf_of(c2, reset_path)
+    assert c2.post(reset_path, data={"csrf": tok, "password": "new password 456", "password2": "mismatch 456"}).status_code == 400
+    done = c2.post(reset_path, data={"csrf": tok, "password": "new password 456", "password2": "new password 456"}, follow_redirects=False)
+    assert done.status_code == 303 and done.headers["location"] == "/login?reset=1"
+
+    # повторное использование той же ссылки запрещено
+    assert c2.get(reset_path).status_code == 400
+
+    # старый пароль не подходит, новый подходит
+    ltok = csrf_of(c2, "/login")
+    assert c2.post("/login", data={"csrf": ltok, "email": "rst@example.com", "password": "old password 123"}).status_code == 400
+    assert c2.post("/login", data={"csrf": ltok, "email": "rst@example.com", "password": "new password 456"}, follow_redirects=False).status_code == 303
+
+    # без SMTP письмо пишется локально в mail_outbox.log
+    app_local = create_app(Settings(data_dir=tmp_path / "s2", inline_jobs=True, secret_key="r" * 32))
+    cl = TestClient(app_local)
+    register(cl, email="log@example.com")
+    cl.post("/forgot", data={"email": "log@example.com", "csrf": csrf_of(cl, "/forgot")})
+    log_text = (tmp_path / "s2" / "mail_outbox.log").read_text(encoding="utf-8")
+    assert "/verify-email/" in log_text and "/reset/" in log_text
+
+
+def test_email_verification_and_optional_enforcement(tmp_path):
+    """Подтверждение почты при регистрации и опциональная проверка перед запуском расчёта."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="v" * 32, mail_inline=True, require_verified_email=True))
+    c = TestClient(app)
+    assert register(c, email="ver@example.com").status_code == 303
+    assert len(app.state.mail_outbox) == 1
+    verify_path = re.search(r"(/verify-email/[^\s]+)", app.state.mail_outbox[0][2]).group(1)
+
+    gen = new_generation(c).headers["location"]
+    r_blocked = c.post(f"{gen}/pay", data={"csrf": csrf_of(c, gen)}, follow_redirects=False)
+    assert r_blocked.status_code == 303 and "verify_needed=1" in r_blocked.headers["location"]
+
+    # неверная ссылка — 400
+    assert c.get("/verify-email/invalid-token").status_code == 400
+
+    # правильная ссылка — подтверждает почту и открывает оплату
+    r_ver = c.get(verify_path, follow_redirects=False)
+    assert r_ver.status_code == 303 and r_ver.headers["location"] == "/cabinet?verified=1"
+    assert "Почта подтверждена" in c.get("/cabinet?verified=1").text
+    r_resend = c.post("/verify-email/resend", data={"csrf": csrf_of(c, "/cabinet")}, follow_redirects=False)
+    assert r_resend.headers["location"] == "/cabinet?verified=1"
+    r_pay = c.post(f"{gen}/pay", data={"csrf": csrf_of(c, gen)}, follow_redirects=False)
+    assert r_pay.status_code == 303 and r_pay.headers["location"].startswith("/pay/fake/")
+
+
+def test_b2b_invoice_request_and_admin_crediting(tmp_path):
+    """Запрос счёта для юрлиц (B2B): валидация ИНН/КПП, событие в CRM и идемпотентное начисление кредитов."""
+    from server.models import Event, InvoiceRequest, User
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="b" * 32, admin_emails=frozenset({"boss@example.com"})))
+    c = TestClient(app)
+    register(c, email="b2b@example.com")
+    tok = csrf_of(c, "/invoice")
+    # неверный ИНН отклоняется
+    bad = c.post("/invoice", data={"csrf": tok, "plan": "pack:10", "company": "ООО Тест", "inn": "123", "email": "b2b@example.com"})
+    assert bad.status_code == 400 and "ИНН" in bad.text
+    # валидная заявка
+    ok = c.post("/invoice", data={"csrf": tok, "plan": "pack:10", "company": "ООО Нефтесервис", "inn": "7700000000",
+                                  "kpp": "770001001", "contact_name": "Иван", "email": "b2b@example.com", "phone": "+7 900 111-22-33"},
+                follow_redirects=False)
+    assert ok.status_code == 303 and "/invoice?sent=1&req=" in ok.headers["location"]
+    with app.state.Session() as db:
+        ir = db.query(InvoiceRequest).one()
+        req_id = ir.id
+        assert ir.qty == 10 and ir.amount_rub == 12000 and ir.status == "new"
+        ev = db.query(Event).filter(Event.kind == "lead").one()
+        assert "счёт для юрлиц (B2B)" in ev.meta and "12000" in ev.meta
+
+    a = TestClient(app)
+    register(a, email="boss@example.com")
+    assert "Новых запросов счетов (B2B): <b>1</b>" in a.get("/admin").text
+    page = a.get("/admin/invoices").text
+    assert "ООО Нефтесервис" in page and "7700000000" in page
+    itok = csrf_of(a, "/admin/invoices")
+    a.post(f"/admin/invoices/{req_id}", data={"csrf": itok, "status": "paid", "admin_note": "Счёт №1", "grant_credits": "1"})
+    # повторное сохранение не начисляет кредиты второй раз
+    a.post(f"/admin/invoices/{req_id}", data={"csrf": itok, "status": "paid", "admin_note": "Счёт №1", "grant_credits": "1"})
+    with app.state.Session() as db:
+        u = db.query(User).filter(User.email == "b2b@example.com").one()
+        assert u.credits == 10
+
+
+def test_legal_pages_offer_privacy_and_disclaimer(tmp_path):
+    """Оферта, политика и инженерная оговорка подтягивают реквизиты и срок хранения из настроек."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="l" * 32,
+                              legal_name="ООО ТестРВС", legal_inn="7701234567", retention_days=45, contact_email="info@testrvs.ru"))
+    c = TestClient(app)
+    home = c.get("/").text
+    assert 'href="/offer"' in home and 'href="/privacy"' in home and 'href="/invoice"' in home
+    offer = c.get("/offer")
+    assert offer.status_code == 200 and "ООО ТестРВС" in offer.text and "7701234567" in offer.text and "45 дн." in offer.text and "Инженерная оговорка" in offer.text
+    priv = c.get("/privacy")
+    assert priv.status_code == 200 and "ООО ТестРВС" in priv.text and "7701234567" in priv.text and "45 дн." in priv.text
+    register(c, email="leg@example.com")
+    gen = new_generation(c).headers["location"]
+    assert "/offer#disclaimer" in c.get(f"{gen}/report").text
+    _pay_fake(c, gen)
+    assert "/offer#disclaimer" in c.get(gen).text
+
+
+def test_disk_cleanup_preserves_active_and_prunes_old(tmp_path):
+    """Очистка диска удаляет устаревшие result/preview/studio/orphan, не трогает активные расчёты и сохраняет agent/files."""
+    import datetime as dt
+    import json
+    import os
+    import time
+    from server.models import Generation, User
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="c" * 32, admin_emails=frozenset({"boss@example.com"}),
+                              retention_days=30, draft_ttl_days=14, studio_ttl_hours=24, report_retention_days=0))
+    now_ts = time.time()
+    old_dt = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(days=40)
+    with app.state.Session() as db:
+        u = User(email="cl@example.com", email_key="cl@example.com", password_hash="x")
+        db.add(u); db.flush()
+        g_old_done = Generation(user_id=u.id, title="old done", status="done", created=old_dt)
+        g_running = Generation(user_id=u.id, title="running", status="running", created=old_dt)
+        g_agent_busy = Generation(user_id=u.id, title="busy", status="done", created=old_dt)
+        g_old_draft = Generation(user_id=u.id, title="draft", status="draft", created=old_dt)
+        db.add_all([g_old_done, g_running, g_agent_busy, g_old_draft])
+        db.commit()
+        ids = (g_old_done.id, g_running.id, g_agent_busy.id, g_old_draft.id)
+
+    gens = tmp_path / "generations"
+    for gid in ids:
+        for sub in ("result", "preview", "agent/files"):
+            p = gens / str(gid) / sub
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "f.bin").write_bytes(b"x" * 1024)
+    (gens / str(ids[2]) / "agent" / "status.json").write_text(json.dumps({"stage": "solve", "updated": now_ts - 40 * 86400}), encoding="utf-8")
+    orphan = gens / "99999"
+    orphan.mkdir(parents=True)
+    (orphan / "x.bin").write_bytes(b"y" * 512)
+    os.utime(orphan, (now_ts - 7200, now_ts - 7200))
+
+    st_old = tmp_path / "studio" / "1" / "oldtok"
+    st_old.mkdir(parents=True)
+    (st_old / "m.step").write_bytes(b"z" * 1024)
+    (st_old / "state.json").write_text(json.dumps({"state": "done", "updated": now_ts - 30 * 3600}), encoding="utf-8")
+    st_live = tmp_path / "studio" / "1" / "livetok"
+    st_live.mkdir(parents=True)
+    (st_live / "state.json").write_text(json.dumps({"state": "running", "updated": now_ts - 60}), encoding="utf-8")
+
+    dry = app.state.cleanup_disk(dry_run=True)
+    assert dry["dry_run"] is True and dry["result_dirs"] == 1 and dry["studio_dirs"] == 1 and dry["orphan_dirs"] == 1
+    assert (gens / str(ids[0]) / "result").exists()
+
+    real = app.state.cleanup_disk(dry_run=False)
+    assert real["result_dirs"] == 1 and real["preview_dirs"] == 2 and real["studio_dirs"] == 1 and real["orphan_dirs"] == 1 and real["report_dirs"] == 0
+    assert not (gens / str(ids[0]) / "result").exists() and not (gens / str(ids[0]) / "preview").exists()
+    assert (gens / str(ids[0]) / "agent" / "files" / "f.bin").exists()      # итоговые отчёты сохраняются
+    assert (gens / str(ids[1]) / "result").exists()                          # running не трогаем
+    assert (gens / str(ids[2]) / "result").exists()                          # active agent не трогаем
+    assert not (gens / str(ids[3]) / "preview").exists()                     # старый черновик очищен
+    assert not orphan.exists() and not st_old.exists() and st_live.exists()
+
+    # кнопка в /admin доступна только администратору
+    c_user = TestClient(app)
+    register(c_user, email="usr@example.com")
+    assert c_user.post("/admin/cleanup", data={"csrf": csrf_of(c_user, "/cabinet")}).status_code == 403
+    c_adm = TestClient(app)
+    register(c_adm, email="boss@example.com")
+    assert c_adm.post("/admin/cleanup", data={"csrf": csrf_of(c_adm, "/admin")}, follow_redirects=False).status_code == 303
+
+

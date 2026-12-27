@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}Сброс пароля — ANSYS REPORT{% endblock %}{% block body %}
+<div class="center"><div class="card auth"><h1>Сброс пароля</h1>
+{% if sent %}
+<div class="okbox">Если аккаунт с адресом <b>{{ email }}</b> существует, мы отправили ссылку для сброса пароля. Ссылка действует 1 час.</div>
+{% if not mailer_configured %}<p class="note">Локальный режим: SMTP не настроен, письмо сохранено в <code>data_dir/mail_outbox.log</code>.</p>{% endif %}
+<p class="row"><a class="btn" href="/login">Вернуться ко входу</a></p>
+{% else %}
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="muted" style="text-align:center;margin:0 0 12px">Укажите почту аккаунта — пришлём одноразовую ссылку для смены пароля.</p>
+{% if error %}<div class="err">{{ error }}</div>{% endif %}
+<label>Почта</label><input type="email" name="email" value="{{ email or '' }}" required>
+<p class="row"><button class="btn">Отправить ссылку</button> <a href="/login" class="muted">Ко входу</a></p>
+</form>
+{% endif %}
+</div></div>{% endblock %}

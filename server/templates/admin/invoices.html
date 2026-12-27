@@ -1,0 +1,44 @@
+{% extends "admin/_base.html" %}{% block title %}Счета B2B{% endblock %}{% block body %}
+<h1>Запросы счетов и КП (B2B)</h1>
+<div class="periods">
+{% for k, t in [('','Все'),('new','Новые'),('invoiced','Счёт выставлен'),('paid','Оплачены'),('canceled','Отменены')] %}
+<a href="/admin/invoices{{ '?s=' + k if k }}" class="{{ 'on' if s == k }}">{{ t }}</a>{% endfor %}
+</div>
+<div class="card"><div class="tw">
+<table class="cards">
+<thead><tr><th>№ / Дата</th><th>Организация</th><th>Тариф / Сумма</th><th>Контакты</th><th>Статус и действия</th></tr></thead>
+<tbody>
+{% for ir, uemail in rows %}
+<tr>
+<td class="first">№{{ ir.id }}<br><small>{{ ir.created.strftime('%d.%m.%Y %H:%M') }}</small></td>
+<td data-l="Организация"><b>{{ ir.company }}</b><br><small>ИНН {{ ir.inn }}{% if ir.kpp %} · КПП {{ ir.kpp }}{% endif %}</small>{% if ir.comment %}<br><small class="muted">{{ ir.comment }}</small>{% endif %}</td>
+<td data-l="Тариф">
+{% if ir.kind == 'pack' %}Пакет {{ ir.qty }} ген.{% elif ir.kind == 'generation' %}1 генерация{% else %}Индивидуальный{% endif %}
+{% if ir.amount_rub %}<br><b>{{ ir.amount_rub|rub }} ₽</b>{% endif %}
+{% if ir.generation_id %}<br><small>заказ №{{ ir.generation_id }}</small>{% endif %}
+{% if ir.credited %}<br><span class="tag done">начислено</span>{% endif %}
+</td>
+<td data-l="Контакты">{{ ir.email }}{% if ir.phone %}<br>{{ ir.phone }}{% endif %}{% if ir.contact_name %}<br><small>{{ ir.contact_name }}</small>{% endif %}{% if uemail %}<br><small>аккаунт: <a href="/admin/clients/{{ ir.user_id }}">{{ uemail }}</a></small>{% endif %}</td>
+<td data-l="Статус">
+<span class="tag {{ ir.status }}">{{ {'new':'новый','invoiced':'счёт выставлен','paid':'оплачен','canceled':'отменён'}.get(ir.status, ir.status) }}</span>
+<form method="post" action="/admin/invoices/{{ ir.id }}" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;min-width:190px">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<select name="status">
+{% for val, lab in [('new','Новый'),('invoiced','Счёт выставлен'),('paid','Оплачен'),('canceled','Отменён')] %}
+<option value="{{ val }}" {{ 'selected' if ir.status == val }}>{{ lab }}</option>{% endfor %}
+</select>
+<input type="text" name="admin_note" value="{{ ir.admin_note or '' }}" placeholder="Заметка (№ счёта, дата)">
+{% if ir.user_id and ir.qty and not ir.credited %}
+<label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" name="grant_credits" value="1" style="width:auto">Начислить {{ ir.qty }} ген.</label>
+{% endif %}
+<button class="btn" style="padding:6px 12px;font-size:13px">Сохранить</button>
+</form>
+</td>
+</tr>
+{% else %}
+<tr><td class="first muted" colspan="5">Заявок на счёт пока нет.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div></div>
+{% endblock %}

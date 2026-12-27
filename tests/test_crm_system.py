@@ -213,3 +213,17 @@ def test_crm_security_limiter_open_redirect_and_filters(tmp_path):
     assert (tmp_path / "crm2" / "notify.log").exists()
     assert Notifier(app2.state.settings).telegram("hi", sync=True) is False
 
+
+def test_b2b_invoice_lead_sets_deal_amount(tmp_path):
+    """Заявка на счёт (B2B) заполняет сумму сделки в CRM."""
+    app = _crm(tmp_path)
+    api = TestClient(app)
+    r = api.post("/api/v1/leads", json={"email": "corp@neft.ru", "company": "ООО Нефть", "amount": 27500,
+                                        "form": "счёт для юрлиц (B2B)", "message": "Пакет 25"},
+                 headers={"Authorization": f"Bearer {TOKEN}"})
+    assert r.status_code == 200
+    with app.state.Session() as db:
+        d = db.query(Deal).one()
+        assert d.amount == 27500
+
+

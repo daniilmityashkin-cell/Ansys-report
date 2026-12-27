@@ -21,17 +21,19 @@
 </div>{% else %}<p>Предпросмотр строится. После подготовки страница обновится.</p>{% endif %}</div></section>
 
 {% if g.status == 'draft' and not has_loads %}<div class="card actionbar"><div><b>Шаг 2: задайте нагрузки</b><p class="muted" style="margin:4px 0 0">Модель создана. Ниже введите продукт, налив, снег, ветер — после этого можно собрать отчёт.</p></div><a class="btn" href="#loads">Задать нагрузки ↓</a></div>
-{% elif g.status == 'draft' %}{% if mode == 'blocked' %}<div class="card actionbar"><b>Отчёт</b><p>{{ why }}</p><p><a class="btn" href="/packs">Купить пакет генераций</a></p></div>
+{% elif g.status == 'draft' %}{% if request.query_params.get('verify_needed') == '1' %}<div class="err">Перед запуском расчёта подтвердите почту <b>{{ user.email }}</b> (ссылка отправлена при регистрации; отправить повторно можно в <a href="/cabinet">личном кабинете</a>).</div>{% endif %}
+{% if mode == 'blocked' %}<div class="card actionbar"><div><b>Отчёт</b><p>{{ why }}</p></div><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="/packs">Купить пакет генераций</a><a class="btn light" href="/invoice?g={{ g.id }}">Оплатить по счёту (юрлица)</a></div></div>
 {% elif report_missing and not st.demo %}<div class="card actionbar"><div><b>Шаг 3: данные для отчёта</b><p class="muted" style="margin:4px 0 0">Отчёт собирается только по вашим данным: заполните {{ report_missing|length }} {{ 'поле' if report_missing|length == 1 else ('поля' if report_missing|length < 5 else 'полей') }} (сталь, реквизиты, нагрузки для таблицы 1).</p></div><a class="btn" href="#report">Заполнить ↓</a></div>
 {% elif st.demo %}<div class="card actionbar"><div><b>Демо-версия</b><p class="muted" style="margin:4px 0 0">Здесь можно посмотреть студию, 3D-модель, нагрузки на модели и ввод толщин. Сборка технического отчёта в Ansys в демо отключена (она запускается на компьютере с Ansys). Готовые отчёты присланы отдельными файлами.</p></div></div>
 {% else %}<div class="card actionbar"><div><b>Собрать технический отчёт одним нажатием</b><p class="muted" style="margin:4px 0 0">Рассчитаем нагрузки, построим модель и посчитаем в Ansys на нашем сервере — отчёт появится на этой странице.{% if mode == 'credit' %} Будет списана 1 генерация из пакета (осталось {{ user.credit_count }}).{% elif mode == 'pay' %} Разовая генерация доступна один раз на аккаунт.{% endif %}</p></div>
-<form method="post" action="/g/{{ g.id }}/pay" onsubmit="try{sessionStorage.setItem('ar_auto{{ g.id }}','1')}catch(e){}"><input type="hidden" name="csrf" value="{{ csrf }}">
-<button class="btn">Собрать отчёт{% if mode == 'pay' %} — {{ st.price_generation_rub|rub }} ₽{% endif %}</button></form></div>{% endif %}
+<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><form method="post" action="/g/{{ g.id }}/pay" onsubmit="try{sessionStorage.setItem('ar_auto{{ g.id }}','1')}catch(e){}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn">Собрать отчёт{% if mode == 'pay' %} — {{ st.price_generation_rub|rub }} ₽{% endif %}</button></form><a class="btn light" href="/invoice?g={{ g.id }}">Оплатить по счёту (юрлица)</a></div></div>{% endif %}
 {% elif g.status == 'done' and st.server_calc %}<div class="card" id="agent"><h2>Технический отчёт</h2>
 <div class="calc" id="calc"><div class="spin" id="calcspin"></div><div><b id="calcstage">{{ 'Готов' if agent and agent.stage == 'done' else 'Готовим расчёт…' }}</b>
 <p class="muted" id="calcmsg" style="margin:4px 0 0">Расчёт в Ansys идёт на нашем сервере. Ничего устанавливать и держать открытым не нужно: можно закрыть страницу, отчёт появится здесь.</p></div></div>
 <ol class="calcsteps" id="calcsteps"><li data-s="queued">В очереди</li><li data-s="download">Подготовка модели</li><li data-s="build">Модель и сетка в Ansys</li><li data-s="solve">Расчёт и отчёт</li><li data-s="done">Готово</li></ol>
-<div id="agentfiles"></div></div>
+<div id="agentfiles"></div>
+<p class="note">Проект отчёта формируется автоматически по вашим исходным данным. Итоговые выводы и применение в ЭПБ подлежат проверке аттестованным экспертом (<a href="/offer#disclaimer">подробнее</a>).</p></div>
 <script>(function(){var gid={{ g.id }},order=["queued","taken","download","build","solve","upload","done"],timer=null;
 var names={queued:"В очереди на расчёт",taken:"Расчётный сервер взял заказ",download:"Готовим модель…",build:"Строим модель и сетку в Ansys…",solve:"Считаем и собираем отчёт…",upload:"Загружаем отчёт…",done:"Отчёт готов",error:"Расчёт не удался"};
 function lab(n){var l=n.toLowerCase();if(l.slice(-5)==".docx")return "Технический отчёт (Word)";if(l.slice(-4)==".pdf")return "Технический отчёт (PDF)";if(l.slice(-5)==".xlsx")return "Таблицы (Excel)";return n}
@@ -53,7 +55,8 @@ tick();timer=setInterval(tick,5000);})();</script>
 <p><a class="btn" id="agentbtn" href="{{ agent_url }}">Собрать отчёт в Ansys</a> <a class="btn light" href="#files">Файлы</a></p>
 <details class="more"><summary>Не запускается? Запуск вручную</summary><p class="muted">Скопируйте и выполните в PowerShell:</p><pre style="white-space:pre-wrap;word-break:break-all">cd C:\Ansys-report; python -m ansys_report agent "{{ agent_url }}"</pre></details>
 <div id="agentstat" class="muted">{{ agent.message if agent and agent.message else '' }}</div>
-<div id="agentfiles"></div></div>
+<div id="agentfiles"></div>
+<p class="note">Проект отчёта формируется автоматически по вашим исходным данным. Итоговые выводы и применение в ЭПБ подлежат проверке аттестованным экспертом (<a href="/offer#disclaimer">подробнее</a>).</p></div>
 <script>(function(){var gid={{ g.id }},st=document.getElementById('agentstat'),fl=document.getElementById('agentfiles');
 var names={idle:'Ожидание запуска помощника',download:'Скачиваю модель…',build:'Строю модель и сетку в Ansys…',solve:'Считаю и собираю отчёт (до 40 минут)…',upload:'Отправляю отчёт…',done:'Готово',error:'Ошибка'};
 function tick(){fetch('/g/'+gid+'/agent.json').then(function(r){return r.json()}).then(function(a){
@@ -64,8 +67,11 @@ fl.innerHTML=(a.files||[]).map(function(n){return '<p><a class="btn light" href=
 tick();setInterval(tick,5000);})();</script>
 {% endif %}
 {% if g.status in ('paid','running') %}<div class="card wait" data-poll="/g/{{ g.id }}/status" data-wait="done"><div class="spin"></div><div><b>Готовим отчёт и файлы…</b><p class="muted">Обычно меньше минуты. Страница обновится сама.</p></div></div>
-{% elif g.status == 'done' %}<div class="card done"><h2>Готово: отчёт и файлы сформированы</h2><p class="muted">Скачайте архив и распакуйте его: внутри папка <b>ansys_model</b> (модель и скрипты для Ansys) и технический отчёт.</p>
-<p><a class="btn" href="/g/{{ g.id }}/all.zip">Скачать всё архивом</a> <a class="btn light" href="/g/{{ g.id }}/report">Технический отчёт</a> <a class="btn light" href="#files">Список файлов</a></p></div>
+{% elif g.status == 'done' %}<div class="card done"><h2>Готово: отчёт и файлы сформированы</h2>
+{% if files %}<p class="muted">Скачайте архив и распакуйте его: внутри папка <b>ansys_model</b> (модель и скрипты для Ansys) и технический отчёт.</p>
+<p><a class="btn" href="/g/{{ g.id }}/all.zip">Скачать всё архивом</a> <a class="btn light" href="/g/{{ g.id }}/report">Технический отчёт</a> <a class="btn light" href="#files">Список файлов</a></p>
+{% else %}<p class="muted">Срок хранения промежуточных файлов модели и 3D-просмотра истёк{% if st.retention_days > 0 %} ({{ st.retention_days }} дн.){% endif %}. Готовые отчёты (если были сформированы) доступны в блоке выше.</p>{% endif %}
+<p class="note">Результаты автоматического расчёта носят расчётно-справочный характер и требуют проверки аттестованным специалистом (<a href="/offer#disclaimer">условия и ограничения</a>).</p></div>
 {% elif g.status == 'error' %}<div class="err">Не удалось выполнить расчёт: {{ g.error }}</div>{% endif %}
 {% if not has_preview %}<div class="card wait" data-poll="/g/{{ g.id }}/status" data-wait="preview"><div class="spin"></div><div><b>Строим просмотр геометрии…</b><p class="muted">Обычно 5–20 секунд. Страница откроется сама.</p></div></div>{% endif %}
 {% set l3 = has_loads or g.status == 'draft' %}{% if g.status == 'draft' %}<div class="loads-split"><div>
