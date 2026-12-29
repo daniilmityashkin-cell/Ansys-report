@@ -217,3 +217,62 @@ def test_stability_labels_required_k_and_deform(tmp_path):
                                                   '"AR: Эксплуатация","AR Wall Deformation",13.94,0,mm\n', encoding="utf-8")
     assert wall_deform_mm(tmp_path, "AR: Эксплуатация") == pytest.approx(13.94)
     assert wall_deform_mm(tmp_path, "AR: другое") is None
+
+
+def test_pontoon_and_seismic_loads_and_cases():
+    """Понтон (РВСП) и сейсмика 8 баллов (СП 14.13330 / ГОСТ 31385 Прил. В): расчёт, случаи, pressure_view и APDL."""
+    import ast
+    from ansys_report.loads.export import build_cases, pressure_view
+
+    base_res = compute(DATA["input"])
+    assert base_res["pontoon"]["enabled"] is False and base_res["seismic"]["enabled"] is False
+    assert [c["id"] for c in build_cases(base_res)] == ["op", "vacuum"]
+
+    bad_pon = {**DATA["input"], "pontoon_type": "aluminum", "pontoon_mass_kg": 0}
+    with pytest.raises(ValueError):
+        compute(bad_pon)
+
+    inp = {
+        **DATA["input"],
+        "pontoon_type": "aluminum",
+        "pontoon_mass_kg": 25000,
+        "pontoon_leg_height_m": 1.8,
+        "seismic_points": 8,
+        "seismic_soil": "II",
+        "seismic_k1": 0.3,
+    }
+    res = compute(inp)
+    assert res["pontoon"]["enabled"] is True and res["pontoon"]["floating_pressure_kpa"] > 0
+    assert res["pontoon"]["bottom_force_n"] == pytest.approx(25000 * 9.8)
+    s = res["seismic"]
+    assert s["enabled"] is True and s["points"] == 8 and s["m_impulsive_kg"] > 0 and s["m_convective_kg"] > 0
+    assert s["base_shear_n"] > 0 and s["moment_nm"] > 0 and s["d_max_m"] > 0 and len(s["belts"]) == inp["n_belts"]
+
+    cases = build_cases(res)
+    ids = [c["id"] for c in cases]
+    assert ids == ["op", "vacuum", "seismic"]
+    op_c, vac_c, seis_c = cases
+    assert op_c["pontoon_mpa"] > 0 and vac_c["bottom_force_n"] == pytest.approx(25000 * 9.8)
+    assert seis_c["seismic"]["points"] == 8 and seis_c["pontoon_mpa"] > 0
+
+    pv_base = pressure_view(build_cases(base_res)[0], inp["wall_height_m"] * 1000)
+    pv_op = pressure_view(op_c, inp["wall_height_m"] * 1000)
+    pv_seis = pressure_view(seis_c, inp["wall_height_m"] * 1000)
+    assert pv_op["bottom_kpa"] > pv_base["bottom_kpa"]
+    assert pv_op["pontoon_kpa"] == pytest.approx(res["pontoon"]["floating_pressure_kpa"], abs=0.01)
+    assert pv_seis["seismic"] is True and pv_seis["wall"]["p_kpa"][0] > pv_op["wall"]["p_kpa"][0]
+
+    # Проверка apdl_case из ansys_scripts/apply_loads.py (IronPython 2)
+    src = (Path(__file__).parents[1] / "ansys_scripts" / "apply_loads.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("fmt", "apdl_case")]
+    ns = {
+        "AX": 2, "FLIP": False, "USE_MASSES": True, "R": inp["diameter_m"] * 500.0, "H": inp["wall_height_m"] * 1000.0,
+        "ns_wall": True, "ns_roof": True, "ns_bottom": True,
+        "L": {"gravity_mm_s2": 9800.0, "model": {}, "point_masses": [], "belt_z_mm": [[i * 1500.0, (i + 1) * 1500.0] for i in range(8)]},
+    }
+    exec(compile(tree, "apply_loads.py", "exec"), ns)
+    apdl_s = ns["apdl_case"](seis_c)
+    assert "ponp=" in apdl_s and "ACEL," in apdl_s and "COS(ATAN2(" in apdl_s
+    apdl_v = ns["apdl_case"](vac_c)
+    assert "CMSEL,S,AR_BOTTOM,NODE" in apdl_v and "F,ALL,FZ,fn" in apdl_v

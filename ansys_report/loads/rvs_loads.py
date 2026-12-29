@@ -19,6 +19,15 @@ NU_TABLE = [[0.95, 0.92, 0.88, 0.83, 0.76, 0.67, 0.56], [0.89, 0.87, 0.84, 0.80,
 PSI = {"l1": 1.0, "l2": 0.95, "l3": 0.95, "t1": 1.0, "t2": 0.9, "t3": 0.7}       # [M100:M105] коэффициенты сочетаний нагрузок
 CE = 0.85                                                                       # [M106] коэффициент, учитывающий снос снега
 BETA_M = [1.8751, 4.69409, 7.85476, 10.99554, 14.13717]                          # [B123:B127]
+PONTOON_TYPES = ("none", "aluminum", "steel_box", "steel_double")
+PONTOON_LABELS = {
+    "none": "Нет (РВС)",
+    "aluminum": "Алюминиевый поплавковый",
+    "steel_box": "Стальной с коробами",
+    "steel_double": "Стальной двудечный",
+}
+SEISMIC_A = {0: 0.0, 7: 0.1, 8: 0.2, 9: 0.4}                                     # СП 14.13330: нормативное ускорение в долях g
+SEISMIC_SOIL = {"I": 0.85, "II": 1.0, "III": 1.25}                               # коэффициент влияния категории грунта
 
 
 def _num(d: dict, key: str, default=None):
@@ -269,6 +278,120 @@ def compute(inp: dict) -> dict:
     w_top = wind[-1]["w_mpa"]
     ring_w = None if w_top is None else 1.4 * w_top / 215 / R_op[2] * D ** 2 * Hw * 1e6      # [B172] требуемый момент сопротивления кольца жёсткости, см3
 
+    # --- понтон (РВСП) ---
+    p_type = str(inp.get("pontoon_type") or "none").strip().lower()
+    if p_type not in PONTOON_TYPES:
+        raise ValueError(f"Неизвестный тип понтона: {p_type}")
+    p_on = bool(inp.get("pontoon_enabled")) or (p_type != "none")
+    if p_on and p_type == "none":
+        p_type = "steel_box"
+    if p_on:
+        p_mass = float(inp.get("pontoon_mass_kg") or 0.0)
+        if p_mass <= 0:
+            raise ValueError("Масса понтона должна быть положительной.")
+        p_leg = float(inp.get("pontoon_leg_height_m") if inp.get("pontoon_leg_height_m") not in (None, "") else 1.8)
+        if p_leg < 0 or p_leg >= Hw:
+            raise ValueError("Высота стоек понтона должна быть в пределах 0…H стенки.")
+        p_area = math.pi * (D / 2.0) ** 2
+        p_float_mpa = (p_mass * g) / p_area * 1e-6
+        p_bot_n = p_mass * g
+        pontoon = {
+            "enabled": True, "type": p_type, "label": PONTOON_LABELS[p_type],
+            "mass_kg": p_mass, "leg_height_m": p_leg,
+            "floating_pressure_mpa": p_float_mpa, "floating_pressure_kpa": p_float_mpa * 1000.0,
+            "bottom_force_n": p_bot_n,
+        }
+        notes.append("Учтён понтон (РВСП): %s, масса %.0f кг, доп. давление при всплытии %.3f кПа." % (
+            PONTOON_LABELS[p_type], p_mass, p_float_mpa * 1000.0))
+    else:
+        pontoon = {
+            "enabled": False, "type": "none", "label": PONTOON_LABELS["none"],
+            "mass_kg": 0.0, "leg_height_m": 0.0,
+            "floating_pressure_mpa": 0.0, "floating_pressure_kpa": 0.0,
+            "bottom_force_n": 0.0,
+        }
+
+    # --- сейсмика (СП 14.13330 / ГОСТ 31385 Приложение В, двухмассовая модель Хауснера) ---
+    s_pts = int(float(inp.get("seismic_points") or 0))
+    if s_pts not in SEISMIC_A:
+        raise ValueError("Сейсмичность площадки должна быть 0 (нет), 7, 8 или 9 баллов.")
+    s_soil = str(inp.get("seismic_soil") or "II").strip().upper()
+    if s_soil not in SEISMIC_SOIL:
+        raise ValueError("Категория грунта по сейсмичности: I, II или III.")
+    s_k1 = float(inp.get("seismic_k1") if inp.get("seismic_k1") not in (None, "") else 0.3)
+    s_kpsi = float(inp.get("seismic_k_psi") if inp.get("seismic_k_psi") not in (None, "") else 1.0)
+    freeboard = max(0.0, Hw - Hop)
+    if s_pts > 0 and Hop > 0:
+        R = D / 2.0
+        Hl = Hop
+        m_liq = math.pi * R ** 2 * Hl * rho * 1000.0
+        d_h = D / Hl
+        h_d = Hl / D
+        th_c = math.tanh(3.67 * h_d)
+        if d_h >= 1.333:
+            ratio_i = math.tanh(0.866 * d_h) / (0.866 * d_h)
+            x_i = 0.375 * Hl
+        else:
+            ratio_i = 1.0 - 0.218 * d_h
+            x_i = (0.5 - 0.094 * d_h) * Hl
+        ratio_i = max(0.0, min(1.0, ratio_i))
+        ratio_c = max(0.0, min(1.0 - ratio_i, 0.230 * d_h * th_c))
+        m_i = m_liq * ratio_i
+        m_c = m_liq * ratio_c
+        T_c = 2.0 * math.pi * math.sqrt(D / (3.67 * g * max(th_c, 1e-6)))
+        arg_xc = min(3.67 * h_d, 10.0)
+        x_c = (1.0 - (math.cosh(arg_xc) - 1.0) / max(arg_xc * math.sinh(arg_xc), 1e-6)) * Hl
+        a0_g = SEISMIC_A[s_pts]
+        soil_coef = SEISMIC_SOIL[s_soil]
+        a_i_g = a0_g * soil_coef * 2.5 * s_k1 * s_kpsi
+        beta_c = min(2.5, max(0.8, 1.0 / max(T_c, 0.4)))
+        a_c_g = a0_g * soil_coef * beta_c * 0.5 * s_k1
+        d_max = 0.42 * D * (a0_g * soil_coef * beta_c)
+        fb_ok = d_max <= freeboard
+        m_shell_eff = sum(belt_mass) + roof_metal
+        base_shear_n = math.sqrt(((m_i + m_shell_eff) * a_i_g * g) ** 2 + (m_c * a_c_g * g) ** 2)
+        moment_nm = math.sqrt(((m_i * x_i + m_shell_eff * Hw * 0.5) * a_i_g * g) ** 2 + (m_c * x_c * a_c_g * g) ** 2)
+        denom_ch = math.cosh(min(1.84 * Hl / R, 10.0))
+        s_belts = []
+        for i in range(n):
+            zb = hb * i
+            if zb < Hl:
+                y = zb / Hl
+                p_i = rho * 1000.0 * (a_i_g * g) * Hl * 0.866 * max(0.0, 1.0 - y * y) * 1e-6
+                p_c = rho * 1000.0 * (a_c_g * g) * R * (math.cosh(min(1.84 * zb / R, 10.0)) / denom_ch) * 1e-6
+                p_s = math.sqrt(p_i ** 2 + p_c ** 2)
+            else:
+                p_s = 0.0
+            ds_hoop = p_s * R / tr[i]
+            ds_mer = moment_nm / (math.pi * R ** 2 * tr[i]) * 1e-6
+            tot_hoop = strength[i]["hoop_mpa"] + ds_hoop
+            tot_mer = strength[i]["meridional_mpa"] + ds_mer
+            eq_s = math.sqrt(tot_mer ** 2 + tot_mer * tot_hoop + tot_hoop ** 2)
+            allow_s = 1.2 * R_op[min(i, 2)]
+            s_belts.append({
+                "belt": i + 1, "z_bottom_m": zb, "p_mpa": p_s, "p_kpa": p_s * 1000.0,
+                "hoop_add_mpa": ds_hoop, "mer_add_mpa": ds_mer,
+                "eq_mpa": eq_s, "allow_mpa": allow_s, "ok": allow_s >= eq_s,
+            })
+        seismic = {
+            "enabled": True, "points": s_pts, "soil": s_soil, "a0_g": a0_g, "soil_coef": soil_coef,
+            "k1": s_k1, "k_psi": s_kpsi, "m_impulsive_kg": m_i, "m_convective_kg": m_c,
+            "T_convective_s": T_c, "a_i_g": a_i_g, "a_c_g": a_c_g,
+            "d_max_m": d_max, "freeboard_m": freeboard, "freeboard_ok": fb_ok,
+            "base_shear_n": base_shear_n, "moment_nm": moment_nm,
+            "belts": s_belts, "ok": all(b["ok"] for b in s_belts),
+        }
+        notes.append("Учтена сейсмика %d баллов (грунт %s, СП 14.13330): Q = %.0f кН, M = %.0f кН·м, волна dmax = %.2f м." % (
+            s_pts, s_soil, base_shear_n / 1000.0, moment_nm / 1000.0, d_max))
+    else:
+        seismic = {
+            "enabled": False, "points": 0, "soil": s_soil, "a0_g": 0.0, "soil_coef": SEISMIC_SOIL[s_soil],
+            "k1": s_k1, "k_psi": s_kpsi, "m_impulsive_kg": 0.0, "m_convective_kg": 0.0,
+            "T_convective_s": 0.0, "a_i_g": 0.0, "a_c_g": 0.0,
+            "d_max_m": 0.0, "freeboard_m": freeboard, "freeboard_ok": True,
+            "base_shear_n": 0.0, "moment_nm": 0.0, "belts": [], "ok": True,
+        }
+
     # --- нагрузки для прикладывания в расчётной модели (МПа, кг, Н)
     loads = {
         "gravity_m_s2": g,
@@ -284,6 +407,8 @@ def compute(inp: dict) -> dict:
         "insulation": {"thickness_m": ins_t, "density_kg_m3": ins_rho},
         "combination_factors": {"gamma_f": {"overpressure": 1.2, "weight_metal": 1.05, "weight_equipment": 1.05, "weight_insulation": 1.3, "snow": 1.4, "wind": 1.4, "vacuum": 1.2},
                                 "psi": PSI, "ce": CE},
+        "pontoon": pontoon,
+        "seismic": seismic,
     }
     return {
         "model": model_params(inp, w0),
@@ -299,5 +424,7 @@ def compute(inp: dict) -> dict:
         "wind": wind, "wind_pulsation_kpa": wg, "nu": nu,
         "stability": {"belts": stability, "sigma1_cr_mpa": sigma1_cr, "sigma2_cr_mpa": sigma2_cr, "e_par": e_par},
         "ring_modulus_cm3": ring_w,
+        "pontoon": pontoon,
+        "seismic": seismic,
         "loads": loads, "equipment_distribution": placed, "notes": notes,
     }

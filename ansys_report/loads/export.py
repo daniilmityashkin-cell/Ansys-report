@@ -21,6 +21,12 @@ def build_cases(res: dict, design: bool = True, fill_levels_m=None, all_cases: b
     snow = (L["snow_mpa"]["design"] if design else L["snow_mpa"]["characteristic"])
     wind = [{"z_lo_mm": w["z_bottom_m"] * 1000, "z_hi_mm": w["z_top_m"] * 1000, "p_mpa": -(w["total_mpa"] or 0) * f_wind} for w in L["wind"]]
     ho, hg = L["hydrostatic_operation"], L["hydrostatic_hydrotest"]
+    pon = L.get("pontoon") or {}
+    pon_on = bool(pon.get("enabled"))
+    pon_leg = float(pon.get("leg_height_m") or 0.0)
+    pon_p_op = float(pon.get("floating_pressure_mpa") or 0.0) if (pon_on and ho["fill_height_m"] > pon_leg) else 0.0
+    pon_p_hg = float(pon.get("floating_pressure_mpa") or 0.0) if (pon_on and hg["fill_height_m"] > pon_leg) else 0.0
+    pon_bot_f = float(pon.get("bottom_force_n") or 0.0) if pon_on else 0.0
 
     def hydro(h):  # градиент МПа/мм и уровень свободной поверхности, мм
         return {"gradient_mpa_mm": h["density_kg_m3"] * g * 1e-9, "free_surface_mm": h["fill_height_m"] * 1000}
@@ -31,11 +37,49 @@ def build_cases(res: dict, design: bool = True, fill_levels_m=None, all_cases: b
         {"id": "vacuum", "name": "Вакуум, снег и ветер (пустой резервуар)", "gravity": True, "masses": True, "hydro": None,
          "uniform_mpa": -vac, "roof_extra_mpa": -snow, "wind": wind},
     ]
+    if pon_on:
+        for c in cases:
+            if c["id"] in ("op", "op_wind") and pon_p_op:
+                c["pontoon_mpa"] = pon_p_op
+            elif c["id"] == "hydrotest" and pon_p_hg:
+                c["pontoon_mpa"] = pon_p_hg
+            elif c["id"] == "vacuum" and pon_bot_f:
+                c["bottom_force_n"] = pon_bot_f
     if not all_cases:                         # в отчёт входят «Эксплуатация», «пустой резервуар» и серия уровней; остальные случаи считаются только по запросу
         cases = [c for c in cases if c["id"] in ("op", "vacuum")]
     for lv in (fill_levels_m or []):          # серия уровней налива для определения допустимой высоты (те же давление и снег, без ветра)
-        cases.append({"id": "fill_%g" % lv, "name": "Налив %g м" % lv, "gravity": True, "masses": True,
-                      "hydro": hydro({"density_kg_m3": ho["density_kg_m3"], "fill_height_m": lv}), "uniform_mpa": p_over, "roof_extra_mpa": -snow, "wind": []})
+        c_lv = {"id": "fill_%g" % lv, "name": "Налив %g м" % lv, "gravity": True, "masses": True,
+                "hydro": hydro({"density_kg_m3": ho["density_kg_m3"], "fill_height_m": lv}), "uniform_mpa": p_over, "roof_extra_mpa": -snow, "wind": []}
+        if pon_on and lv > pon_leg:
+            c_lv["pontoon_mpa"] = float(pon.get("floating_pressure_mpa") or 0.0)
+        cases.append(c_lv)
+    seis = L.get("seismic") or {}
+    if seis.get("enabled"):
+        hb_mm = I["belt_height"] * 1000.0
+        c_s = {
+            "id": "seismic",
+            "name": f"Сейсмика {int(seis['points'])} баллов (ОЭ)",
+            "gravity": True,
+            "masses": True,
+            "hydro": hydro(ho),
+            "uniform_mpa": p_over,
+            "roof_extra_mpa": 0.0,
+            "wind": [],
+            "seismic": {
+                "points": int(seis["points"]),
+                "a_i_g": float(seis["a_i_g"]),
+                "a_c_g": float(seis["a_c_g"]),
+                "base_shear_n": float(seis["base_shear_n"]),
+                "moment_nm": float(seis["moment_nm"]),
+                "belts": [
+                    {"z_lo_mm": (b["belt"] - 1) * hb_mm, "z_hi_mm": b["belt"] * hb_mm, "p_mpa": float(b["p_mpa"])}
+                    for b in (seis.get("belts") or [])
+                ],
+            },
+        }
+        if pon_p_op:
+            c_s["pontoon_mpa"] = pon_p_op
+        cases.append(c_s)
     return cases
 
 
@@ -48,28 +92,37 @@ def report_fill_levels(res: dict) -> list[float]:
 
 def pressure_view(case: dict, H_mm: float, n: int = 96) -> dict:
     """Нагрузки расчётного случая в виде для показа на сайте: давление, кПа, по высоте стенки (ровно та же формула, что в apply_loads.py:
-    равномерное + гидростатика ниже свободной поверхности + ветер по поясам), на крышу и на днище. «+» - изнутри наружу, «−» - снаружи внутрь."""
+    равномерное + гидростатика ниже свободной поверхности + понтон + ветер по поясам + сейсмика при cos θ = 1), на крышу и на днище. «+» - изнутри наружу, «−» - снаружи внутрь."""
     pu = case["uniform_mpa"]
     hy = case.get("hydro")
     grad = hy["gradient_mpa_mm"] if hy else 0.0
     zfs = hy["free_surface_mm"] if hy else 0.0
+    pon_p = float(case.get("pontoon_mpa") or 0.0)
+    seis = case.get("seismic")
+    s_belts = (seis.get("belts") or []) if seis else []
     zs, ps = [], []
     for i in range(n):
         z = (i + 0.5) * H_mm / n
         pv = pu
         if grad > 0 and z < zfs:
-            pv += grad * (zfs - z)
+            pv += grad * (zfs - z) + pon_p
         for w in case.get("wind") or []:
             if w["z_lo_mm"] <= z < w["z_hi_mm"]:
                 pv += w["p_mpa"]
+        for sb in s_belts:
+            if sb["z_lo_mm"] <= z < sb["z_hi_mm"]:
+                pv += sb["p_mpa"]
         zs.append(round(z / 1000.0, 4))
         ps.append(round(pv * 1000.0, 4))
     return {"id": case["id"], "name": case["name"], "gravity": bool(case["gravity"]), "masses": bool(case["masses"]),
             "wall": {"z_m": zs, "p_kpa": ps}, "roof_kpa": round((pu + case["roof_extra_mpa"]) * 1000.0, 4),
-            "bottom_kpa": round((pu + grad * zfs) * 1000.0, 4) if hy else None,
+            "bottom_kpa": round((pu + grad * zfs + pon_p) * 1000.0, 4) if hy else None,
             "free_surface_m": round(zfs / 1000.0, 3) if hy else None, "uniform_kpa": round(pu * 1000.0, 4),
             "snow_kpa": round(-case["roof_extra_mpa"] * 1000.0, 4), "wind": bool(case.get("wind")),
-            "wind_kpa": [round(w["p_mpa"] * 1000.0, 4) for w in (case.get("wind") or [])]}
+            "wind_kpa": [round(w["p_mpa"] * 1000.0, 4) for w in (case.get("wind") or [])],
+            "pontoon_kpa": round(pon_p * 1000.0, 4) if pon_p else 0.0,
+            "bottom_force_n": round(float(case.get("bottom_force_n") or 0.0), 1),
+            "seismic": bool(seis)}
 
 
 def _json_default(o):

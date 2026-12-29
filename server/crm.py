@@ -27,10 +27,10 @@ KINDS = {"visit": "Визит на сайт", "register": "Регистраци�
          "generation_delete": "Удалил черновик",
          "loads": "Задал нагрузки", "report_data": "Заполнил данные отчёта", "pay_start": "Нажал «Собрать отчёт» / оплату",
          "paid": "Оплата прошла", "pack_start": "Выбрал пакет", "files_ready": "Модель подготовлена, в очереди на расчёт", "job_done": "Технический отчёт готов", "job_error": "Ошибка расчёта",
-         "download": "Скачал файлы", "agent": "Помощник Ansys", "agent_requeue": "Повторный запуск расчёта", "credits": "Выданы генерации (вручную)",
+         "download": "Скачал файлы", "agent": "Расчётный сервер Ansys", "agent_requeue": "Повторный запуск расчёта", "credits": "Выданы генерации (вручную)",
          "credit_refund": "Возврат генерации при ошибке", "password_reset_request": "Запросил сброс пароля",
          "password_reset": "Сбросил пароль", "email_verified": "Подтвердил почту", "disk_cleanup": "Очистка диска",
-         "lead": "Заявка с сайта"}
+         "profile_save": "Сохранил профиль исполнителя", "lead": "Заявка с сайта"}
 STATUSES = ["Новый", "В работе", "Клиент", "Постоянный", "Отказ"]
 SEARCH = {"yandex": "Яндекс", "google": "Google", "mail.ru": "Mail.ru", "bing": "Bing", "duckduckgo": "DuckDuckGo"}
 SOCIAL = {"vk.com": "ВКонтакте", "t.me": "Telegram", "telegram": "Telegram", "ok.ru": "Одноклассники", "dzen.ru": "Дзен",

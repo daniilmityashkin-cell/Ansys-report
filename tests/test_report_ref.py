@@ -162,3 +162,42 @@ def test_report_edge_cases_16_belts_grouped_b1_b2_and_appendix3(tmp_path):
     assert t11.rows[2].cells[1].text != t12.rows[2].cells[1].text
     assert len(d.tables) <= 9
 
+
+def test_report_with_pontoon_seismic_and_org_name(tmp_path):
+    """White-label org_name + понтон РВСП + сейсмика 8 баллов выводятся в отчёт без добавления лишних таблиц Word."""
+    _, d_base = _report(tmp_path)
+    base_tables = len(d_base.tables)
+
+    loads_ps = {
+        "diameter_m": 28.5, "wall_height_m": 17.88, "belt_height_m": 1.49, "n_belts": 12,
+        "thicknesses_mm": [16, 14, 13, 12, 12, 12, 12, 12, 11, 11, 11, 11],
+        "product_density_t_m3": 0.9, "fill_height_m": 15.5, "hydrotest_height_m": 16.5, "max_fill_height_m": 15.5,
+        "overpressure_pa": 0, "vacuum_pa": 0, "snow_district": "IV", "wind_district": "II", "terrain": "A",
+        "roof_rise_m": 3.11, "roof_deck_thickness_m": 0.004, "ryn_mpa": 325,
+        "pontoon_enabled": True, "pontoon_type": "aluminum", "pontoon_mass_kg": 18000, "pontoon_leg_height_m": 1.8,
+        "seismic_points": 8, "seismic_soil": "II", "seismic_k1": 0.3,
+    }
+    data, err = RI.parse({**T001, "org_name": "ООО «ЭкспертПром»"})
+    assert not err
+    p = load_project(YAML)
+    an = RI.anketa(data, loads_ps)
+    p.report["org_name"] = an["org_name"]
+    p.raw["report_data"] = json.loads(an["report_data"])
+    p.tank.update(name=an["tank_name"], site=an["site"], site_number=an["site_number"], purpose=an["purpose"])
+    from ansys_report.project import _apply_report_steel
+    _apply_report_steel(p.raw)
+    path, _ = build_report(p, tmp_path / "ps.docx")
+    d = docx.Document(path)
+
+    assert len(d.tables) == base_tables
+    body = "\n".join(x.text for x in d.paragraphs)
+    assert "ООО «ЭкспертПром»" in d.paragraphs[0].text
+    assert "РВСП" in body and "6.2 Оценка сейсмостойкости резервуара" in body
+    assert "Оценка сейсмостойкости при 8 баллах" in body
+    rows = {r.cells[0].text: r.cells[1].text for r in d.tables[1].rows}
+    assert "Понтон (РВСП)" in rows and "Алюминиевый" in rows["Понтон (РВСП)"]
+    assert "Сейсмичность площадки (СП 14.13330)" in rows and "8 баллов" in rows["Сейсмичность площадки (СП 14.13330)"]
+    m = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+    formulas = ["".join(t.text or "" for t in om.iter(m + "t")) for om in d.element.body.iter(m + "oMath")]
+    assert any("Q =" in f and "M =" in f for f in formulas)
+

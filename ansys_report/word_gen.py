@@ -185,7 +185,12 @@ class Report:
         """Титульный лист как в образце: всё 14 пт, по центру; заголовок полужирный."""
         r, t = self.p.report, self.p.tank
         C = dict(align=CENTER, indent=0, size=14)
-        for _ in range(6): self.para(**C)
+        org = (r.get("org_name") or "").strip()
+        if org:
+            self.para(org, bold=True, **C)
+            for _ in range(5): self.para(**C)
+        else:
+            for _ in range(6): self.para(**C)
         self.para(f"ТЕХНИЧЕСКИЙ ОТЧЕТ №{r['number']}", bold=True, **C)
         self.para("по результатам расчета методом конечных элементов", **C)
         self.para(**C)
@@ -304,6 +309,10 @@ class Report:
             rho_t = float(t.get("product_density") or 0) / 1000
             self.body(f"Верхний аварийный уровень налива продукта по проекту составляет – {fmt(t['fill_level']/1000)} м. "
                       f"Плотность хранимого продукта составляет {fmt(rho_t, 1 if abs(rho_t * 10 - round(rho_t * 10)) < 1e-9 else 3)} т/м3.")
+        pon = rd.get("pontoon") or {}
+        if pon.get("enabled"):
+            self.body(f"Резервуар оснащён понтоном (РВСП): {pon.get('label', '')}, масса {fmt(pon.get('mass_kg', 0), 0)} кг, "
+                      f"высота опорных стоек {fmt(pon.get('leg_height_m', 0))} м; расчётное дополнительное давление на продукт при всплытии составляет {fmt(pon.get('floating_pressure_kpa', 0), 3)} кПа.")
         groups = T.thickness_groups(th)
         if groups.startswith("первого –"):
             thick_line = "Номинальная толщина " + groups.replace("первого –", "первого пояса стенки резервуара –", 1) + "."
@@ -454,6 +463,15 @@ class Report:
         if rd.get("wind_kpa") is not None:
             L(f"ветровая нагрузка (расчет устойчивости пустого резервуара): расчетное ветровое давление w0 = {g3(rd['wind_kpa'])} кПа, тип местности "
               f"{cyr(rd.get('terrain') or '')}, изменение по высоте – по СП 20.13330.2016;")
+        pon = rd.get("pontoon") or {}
+        if pon.get("enabled"):
+            L(f"нагрузка от понтона (РВСП, {pon.get('label', '')}): при всплытии (налив выше {fmt(pon.get('leg_height_m', 0))} м) "
+              f"дополнительное давление на продукт pп = {fmt(pon.get('floating_pressure_kpa', 0), 3)} кПа; "
+              f"в опорожнённом состоянии вес на опорные стойки Fп = {fmt(pon.get('bottom_force_n', 0), 0)} Н;")
+        seis = rd.get("seismic") or {}
+        if seis.get("enabled"):
+            L(f"сейсмическое воздействие интенсивностью {int(seis['points'])} баллов (СП 14.13330 / ГОСТ 31385 Приложение В, категория грунта {cyr(seis.get('soil', ''))}):")
+            self.formula([f"Q = {fmt(seis.get('base_shear_n', 0) / 1000.0, 1)} кН;  M = {fmt(seis.get('moment_nm', 0) / 1000.0, 1)} кН∙м."])
         L("Закрепление модели происходит по днищу путем задания ограничения по всем осям.")
 
     # ---------- нагрузки и свойства объекта ----------
@@ -506,6 +524,12 @@ class Report:
                 ["Учет сдувания снега с крыши", rd.get("snow_blowoff") or ""], ["Тип местности", cyr(rd.get("terrain") or "")],
                 ["Расчетное ветровое давление, кПа", g3(rd.get("wind_kpa"))],
                 ["Класс опасности резервуара по ГОСТ 31385-2023", rd.get("hazard_class") or t.get("hazard_class") or ""]]
+        pon = rd.get("pontoon") or {}
+        if pon.get("enabled"):
+            rows.append(["Понтон (РВСП)", f"{pon.get('label', '')}, {fmt(pon.get('mass_kg', 0), 0)} кг"])
+        seis = rd.get("seismic") or {}
+        if seis.get("enabled"):
+            rows.append(["Сейсмичность площадки (СП 14.13330)", f"{int(seis['points'])} баллов, грунт {cyr(seis.get('soil', ''))}"])
         return rows
 
     def object_rows(self) -> list[list]:
@@ -608,6 +632,27 @@ class Report:
         for i, s in enumerate(self.c["stability"], 1):
             k = g3(round(s["k"], 1)) if s["k"] > 0 else "нет данных"
             self.figure(f"fig_stab{i}", f"Коэффициент запаса устойчивости Fкр/F = k = {k}, {s['case'][0].lower() + s['case'][1:]}", width_cm=16.0)
+        seis = self.rd.get("seismic") or {}
+        if seis.get("enabled"):
+            self.h2("6.2 Оценка сейсмостойкости резервуара (СП 14.13330 / ГОСТ 31385 Приложение В)")
+            belts_s = seis.get("belts") or []
+            p_max_kpa = max((b.get("p_kpa", 0.0) for b in belts_s), default=0.0)
+            eq_max = max((b.get("eq_mpa", 0.0) for b in belts_s), default=0.0)
+            allow_min = min((b.get("allow_mpa", 0.0) for b in belts_s), default=0.0)
+            self.body(
+                f"Расчёт выполнен по двухмассовой модели Хауснера (СП 14.13330 / ГОСТ 31385 Приложение В) для площадки сейсмичностью "
+                f"{int(seis['points'])} баллов (категория грунта {cyr(seis.get('soil', ''))}, коэффициент K1 = {g3(seis.get('k1', 0.3))})."
+            )
+            self.bullets([
+                f"импульсная и конвективная массы продукта: mi = {fmt(seis.get('m_impulsive_kg', 0) / 1000.0, 1)} т, mc = {fmt(seis.get('m_convective_kg', 0) / 1000.0, 1)} т;",
+                f"период колебаний первой волны (плескания): Tc = {fmt(seis.get('T_convective_s', 0), 2)} с; расчётные ускорения ai = {fmt(seis.get('a_i_g', 0), 3)}g, ac = {fmt(seis.get('a_c_g', 0), 3)}g;",
+                f"перерезывающая сила у днища: Q = {fmt(seis.get('base_shear_n', 0) / 1000.0, 1)} кН; опрокидывающий момент: M = {fmt(seis.get('moment_nm', 0) / 1000.0, 1)} кН·м;",
+                f"высота волны плескания: dmax = {fmt(seis.get('d_max_m', 0), 2)} м при свободном борте {fmt(seis.get('freeboard_m', 0), 2)} м "
+                + ("(перелив не ожидается);" if seis.get("freeboard_ok") else "(риск перелива продукта!);"),
+                f"максимальное гидродинамическое давление на стенку: {fmt(p_max_kpa, 2)} кПа; максимальные эквивалентные напряжения с учётом сейсмики "
+                f"{fmt(eq_max, 1)} МПа при допускаемых 1,2∙Ri = {fmt(allow_min, 1)} МПа — "
+                + ("условие прочности выполнено." if seis.get("ok") else "условие прочности НЕ выполнено."),
+            ])
 
     def _allowed_fill(self) -> str | None:
         res, c = self.p.raw["results"], self.c
@@ -646,6 +691,18 @@ class Report:
                          + f" запасом устойчивости (требуется k ≥ {g3(req)}). Данный результат не зависит от высоты налива, поскольку считается пустой РВС под ветровой нагрузкой.")
         else:
             items.append("Коэффициент запаса устойчивости не получен (нет результатов расчета на устойчивость).")
+        pon = self.rd.get("pontoon") or {}
+        if pon.get("enabled"):
+            items.append(f"В расчёте учтено влияние понтона (РВСП, {pon.get('label', '')}, масса {fmt(pon.get('mass_kg', 0), 0)} кг): "
+                         f"дополнительное давление при всплытии {fmt(pon.get('floating_pressure_kpa', 0), 3)} кПа, нагрузка на днище в опорожнённом состоянии {fmt(pon.get('bottom_force_n', 0), 0)} Н.")
+        seis = self.rd.get("seismic") or {}
+        if seis.get("enabled"):
+            items.append(
+                f"Оценка сейсмостойкости при {int(seis['points'])} баллах (СП 14.13330, грунт {cyr(seis.get('soil', ''))}): прочность стенки в особом сочетании "
+                + ("обеспечена" if seis.get("ok") else "НЕ обеспечена")
+                + f"; высота волны плескания dmax = {fmt(seis.get('d_max_m', 0), 2)} м при свободном борте {fmt(seis.get('freeboard_m', 0), 2)} м ("
+                + ("достаточно" if seis.get("freeboard_ok") else "недостаточно — риск перелива") + ")."
+            )
         af = self._allowed_fill()
         items.append(f"Допустимый уровень налива продукта по условию прочности составил {af} м." if af else
                      "Для продолжения эксплуатации требуется снижение уровня налива или вывод резервуара в ремонт; допустимый уровень налива следует определить повторным расчетом.")

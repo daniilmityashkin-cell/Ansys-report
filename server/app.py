@@ -27,7 +27,8 @@ from .auth import (hash_password, verify_password, normalize_email, valid_email,
 from .cleanup import cleanup_data_dir
 from .mailer import Mailer
 from .fingerprint import data_key
-from .loadsinput import DEFAULTS, SNOW, WIND, TERRAINS
+from .loadsinput import DEFAULTS, SNOW, WIND, TERRAINS, SEISMIC_POINTS, SEISMIC_SOILS, form_from_loads_input
+from ansys_report.loads.rvs_loads import PONTOON_LABELS
 from ansys_report import report_input as RI
 from .structinput import DEFAULTS as SDEFAULTS, SHAPES, ROOF_SHAPES
 from .payments import get_provider, settle
@@ -139,7 +140,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return
             g.status, g.error = ("done", "") if not error else ("error", error)
             crm.log(db, "job_error" if error else "files_ready", user_id=g.user_id, commit=False, generation=gid, error=error[:200] if error else "")
-            if not error and st.server_calc and (gen_dir(gid) / "result" / "ansys_model").exists():     # отчёт считает наш расчётный сервер
+            if not error and (gen_dir(gid) / "result" / "ansys_model").exists():     # отчёт считает наш расчётный сервер
                 _write_agent_status(gid, {"stage": "queued", "message": "", "updated": time.time()}, db)
             if error:                                                  # ошибка расчёта: генерация возвращается в пакет
                 _refund_generation_credit(db, gid)
@@ -556,6 +557,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return RedirectResponse(f"/invoice?sent=1&req={req_id}", status_code=303)
 
     # --- кабинет ---
+    PROFILE_KEYS = (
+        "org_name", "number_prefix", "executor_position", "executor_name", "contractor", "phone",
+        "steel_name", "steel_standard", "steel_density", "steel_e_mpa", "steel_poisson",
+        "steel_ultimate_mpa", "steel_yield_mpa", "elongation_pct", "steel_thickness_range",
+    )
+
+    def _user_profile(u: User | None) -> dict:
+        if not u or not u.report_profile:
+            return {}
+        try:
+            data = json.loads(u.report_profile)
+            return {k: str(data.get(k) or "") for k in PROFILE_KEYS} if isinstance(data, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
     @app.get("/cabinet", response_class=HTMLResponse)
     def cabinet(request: Request):
         with Session() as db:
@@ -573,7 +589,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if g.status == "done":
                     a = agent_state(g.id)
                     stage = a.get("stage") or ""
-                    has_pkg = (gen_dir(g.id) / "result" / "ansys_model").exists()
                     for fn in a.get("files") or []:
                         fl = fn.lower()
                         if fl.endswith(".docx"):
@@ -590,8 +605,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         st_tag, st_label = "running", "в очереди Ansys"
                     elif stage in ("taken", "download", "build", "solve", "upload"):
                         st_tag, st_label = "running", "считается в Ansys"
-                    elif has_pkg and not st.server_calc:
-                        st_tag, st_label = "done", "ждёт помощник Ansys"
                 rows.append({"g": g, "tag": st_tag, "label": st_label, "report_files": report_files})
             return render(
                 request, "cabinet.html", u, gens=gens, rows=rows, invoices=invoices, unlimited=is_unlimited(u),
@@ -599,7 +612,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 verified_ok=request.query_params.get("verified") == "1",
                 verify_sent=request.query_params.get("verify_sent") == "1",
                 verify_wait=request.query_params.get("verify_wait") == "1",
+                profile=_user_profile(u),
+                profile_saved=request.query_params.get("profile_saved") == "1",
+                profile_error=request.query_params.get("profile_error", "")[:400],
             )
+
+    @app.post("/cabinet/profile")
+    async def save_profile(request: Request):
+        raw_form = await request.form()
+        bad = deny_csrf(request, str(raw_form.get("csrf", "")))
+        if bad:
+            return bad
+        from urllib.parse import quote
+        with Session() as db:
+            u = current_user(request, db)
+            if not u:
+                return RedirectResponse("/login", status_code=303)
+            prof = {k: str(raw_form.get(k, "")).strip()[:400 if k == "contractor" else 200] for k in PROFILE_KEYS}
+            steel_form = {k: prof[k] for k in PROFILE_KEYS if k.startswith("steel_") or k == "elongation_pct"}
+            _, errors = RI.parse(steel_form)
+            if errors:
+                return RedirectResponse(f"/cabinet?profile_error={quote(' '.join(errors)[:360])}#profile-box", status_code=303)
+            u.report_profile = json.dumps(prof, ensure_ascii=False)
+            if prof["org_name"] and not (u.company or "").strip():
+                u.company = prof["org_name"][:200]
+            if prof["phone"] and not (u.phone or "").strip():
+                u.phone = prof["phone"][:40]
+            crm.log(db, "profile_save", user_id=u.id, request=request, commit=False, org_name=prof["org_name"][:120])
+            db.commit()
+        return RedirectResponse("/cabinet?profile_saved=1#profile-box", status_code=303)
 
     @app.post("/g/{gid}/delete")
     def delete_draft(request: Request, gid: int, csrf: str = Form("")):
@@ -621,6 +662,71 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db.commit()
         shutil.rmtree(gen_dir(gid), ignore_errors=True)
         return RedirectResponse("/cabinet", status_code=303)
+
+    @app.post("/g/{gid}/clone")
+    async def clone_generation(request: Request, gid: int):
+        raw_form = await request.form()
+        bad = deny_csrf(request, str(raw_form.get("csrf", "")))
+        if bad:
+            return bad
+        import shutil
+        from urllib.parse import quote
+        with Session() as db:
+            u, g = _owned(db, request, gid)
+            if not u:
+                return RedirectResponse("/login", status_code=303)
+            if not g:
+                return HTMLResponse("Не найдено", status_code=404)
+            src = gen_dir(g.id)
+            ip = src / "input.json"
+            if not ip.exists():
+                return RedirectResponse(f"/g/{gid}?clone_error={quote('Исходные замеры не найдены')}#clone-box", status_code=303)
+            try:
+                from ansys_report.geometry.rvs_core import number
+                from ansys_report.loads.rvs_loads import compute as compute_loads
+                from .tableinput import _apply_thickness_text
+                project = json.loads(ip.read_text(encoding="utf-8-sig"))
+                sp = src / "structure.json"
+                structure = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else None
+                lp = src / "loads_input.json"
+                loads_in = json.loads(lp.read_text(encoding="utf-8")) if lp.exists() else None
+                thick_txt = str(raw_form.get("thicknesses", "")).strip()
+                if thick_txt:
+                    _apply_thickness_text(project, thick_txt)
+                fill_txt = str(raw_form.get("fill_m", "")).strip()
+                dens_txt = str(raw_form.get("density_t_m3", "")).strip()
+                H = number(project["height"], "Высота")
+                if loads_in is not None:
+                    loads_in["thicknesses_mm"] = [number(b[1], "Толщина пояса") for b in project["bands"]]
+                    if fill_txt:
+                        fv = number(fill_txt, "Уровень налива")
+                        if fv <= 0 or fv > H:
+                            raise ValueError(f"Уровень налива должен быть в пределах 0…{H:g} м.")
+                        loads_in["fill_height_m"] = fv
+                        loads_in["max_fill_height_m"] = fv
+                        loads_in["hydrotest_height_m"] = max(float(loads_in.get("hydrotest_height_m") or fv), fv)
+                    if dens_txt:
+                        dv = number(dens_txt, "Плотность продукта")
+                        if dv <= 0:
+                            raise ValueError("Плотность продукта должна быть положительной.")
+                        loads_in["product_density_t_m3"] = dv
+                    compute_loads(loads_in)
+                elif fill_txt or dens_txt:
+                    raise ValueError("В исходном заказе не заданы нагрузки — сначала сохраните нагрузки в копии.")
+                summary = _preview(project)
+                new_title = str(raw_form.get("title", "")).strip() or f"{g.title} (пересчёт)"
+                ng = _create_generation(db, u, new_title, project, summary, loads_in, structure)
+                dst = gen_dir(ng.id)
+                rp = src / "report_input.json"
+                if rp.exists():
+                    shutil.copy2(rp, dst / "report_input.json")
+                sf_src = src / "survey_full.csv"
+                sf_dst = dst / "survey_full.csv"
+                if sf_src.exists() and not sf_dst.exists():
+                    shutil.copy2(sf_src, sf_dst)
+            except Exception as e:  # noqa: BLE001
+                return RedirectResponse(f"/g/{gid}?clone_error={quote(str(e)[:260])}#clone-box", status_code=303)
+            return RedirectResponse(f"/g/{ng.id}?cloned={gid}", status_code=303)
 
     @app.get("/new")
     def new_form():
@@ -760,12 +866,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return render(request, "new_table.html", u, error=str(e), f=form, snow=SNOW, wind=WIND, terrains=TERRAINS, nz_rows=nz_rows, **SCTX, status_code=400)
             return RedirectResponse(f"/g/{gid}", status_code=303)
 
+    # --- демо-проект в 1 клик и образцы отчётов ---
+    @app.get("/demo/project.json")
+    def demo_project_json():
+        from .demo_data import demo_project_bundle
+        b = demo_project_bundle()
+        return JSONResponse({"title": b["title"], "project": b["project"], "structure": b["structure"]})
+
+    @app.post("/demo/start")
+    async def demo_start(request: Request, csrf: str = Form("")):
+        bad = deny_csrf(request, csrf)
+        if bad:
+            return bad
+        with Session() as db:
+            u = current_user(request, db)
+            if not u:
+                return RedirectResponse("/studio?demo=1", status_code=303)
+            from .demo_data import demo_project_bundle
+            b = demo_project_bundle()
+            summary = _preview(b["project"])
+            g = _create_generation(db, u, b["title"], b["project"], summary, b["loads_input"], b["structure"])
+            ri = dict(b["report_input"])
+            prof = _user_profile(u)
+            for k, v in prof.items():
+                if k == "number_prefix" or not v:
+                    continue
+                if k in ri:
+                    ri[k] = v
+            if prof.get("number_prefix"):
+                ri["number"] = f"{prof['number_prefix']}{g.id:03d}"
+            (gen_dir(g.id) / "report_input.json").write_text(json.dumps(ri, ensure_ascii=False), encoding="utf-8")
+            return RedirectResponse(f"/g/{g.id}?demo=1", status_code=303)
+
+    @app.get("/sample-report.pdf")
+    def sample_report_pdf():
+        from .demo_data import ensure_sample_reports
+        pdf_path, _ = ensure_sample_reports(st.data_dir)
+        return FileResponse(
+            pdf_path,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'inline; filename="Sample_Report_RVS10000.pdf"'},
+        )
+
+    @app.get("/sample-report.docx")
+    def sample_report_docx():
+        from .demo_data import ensure_sample_reports
+        _, docx_path = ensure_sample_reports(st.data_dir)
+        return FileResponse(
+            docx_path,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename="Sample_Report_RVS10000.docx",
+        )
+
     # --- студия: пошаговый ввод геометрии (измерения -> геометрия -> конструкция -> нагрузки) ---
     @app.get("/studio", response_class=HTMLResponse)
     def studio_page(request: Request):
         with Session() as db:
             u = current_user(request, db)
-            if not u:
+            if not u and request.query_params.get("demo") != "1":
                 return RedirectResponse("/login", status_code=303)
             return render(request, "studio.html", u, f={**DEFAULTS, **SDEFAULTS}, snow=SNOW, wind=WIND, terrains=TERRAINS, **SCTX)
 
@@ -886,7 +1044,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 lform = {k: str(v) for k, v in (body.get("loads") or {}).items() if k.startswith("l_")}
                 from .loadsinput import build_loads_input
                 loads_in = build_loads_input(lform, project) if lform.get("l_on") else None
+                from_gid_raw = body.get("from_gid")
+                src_dir = None
+                if from_gid_raw not in (None, "", 0, "0"):
+                    try:
+                        fg = db.get(Generation, int(from_gid_raw))
+                        if fg and fg.user_id == u.id:
+                            src_dir = gen_dir(fg.id)
+                    except (TypeError, ValueError):
+                        src_dir = None
+                if src_dir and loads_in is None and (src_dir / "loads_input.json").exists():
+                    try:
+                        from ansys_report.geometry.rvs_core import number
+                        from ansys_report.loads.rvs_loads import compute as compute_loads
+                        li = json.loads((src_dir / "loads_input.json").read_text(encoding="utf-8"))
+                        thick = [number(b[1], "Толщина пояса") for b in project["bands"]]
+                        n_b = len(thick)
+                        li["diameter_m"] = D
+                        li["wall_height_m"] = H
+                        li["belt_height_m"] = H / n_b
+                        li["n_belts"] = n_b
+                        li["thicknesses_mm"] = thick
+                        for lk in ("fill_height_m", "max_fill_height_m", "hydrotest_height_m"):
+                            if li.get(lk) is not None and float(li[lk]) > H:
+                                li[lk] = H
+                        compute_loads(li)
+                        loads_in = li
+                    except Exception:  # noqa: BLE001
+                        loads_in = None
                 gid = _create_generation(db, u, str(body.get("title") or ""), project, summary, loads_in, structure).id
+                if src_dir and (src_dir / "report_input.json").exists():
+                    import shutil
+                    shutil.copy2(src_dir / "report_input.json", gen_dir(gid) / "report_input.json")
             except Exception as e:  # noqa: BLE001
                 return JSONResponse({"error": str(e)}, status_code=400)
             return JSONResponse({"url": f"/g/{gid}"})
@@ -1012,11 +1201,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if g.status == "draft" and app.state.reconcile(u.id):      # вернулся с оплаты, а уведомление ещё не пришло
                 db.refresh(g)
             loads_view = None
+            li_raw = None
             lp = gen_dir(g.id) / "loads_input.json"
             if lp.exists():
                 try:
+                    li_raw = json.loads(lp.read_text(encoding="utf-8"))
                     from ansys_report.loads.rvs_loads import compute as compute_loads
-                    loads_view = compute_loads(json.loads(lp.read_text(encoding="utf-8")))
+                    loads_view = compute_loads(li_raw)
                 except Exception as e:  # noqa: BLE001
                     loads_view = {"error": str(e)}
             sp = gen_dir(g.id) / "structure.json"
@@ -1024,14 +1215,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mode, why = pay_mode(db, u, g) if g.status == "draft" else ("", "")
             rdata = _report_data(g.id)
             return render(request, "generation.html", u, g=g, summary=json.loads(g.summary or "{}"), mode=mode, why=why, loads_view=loads_view, structure=structure,
-                          has_loads=lp.exists(), lf=DEFAULTS, snow=SNOW, wind=WIND, terrains=TERRAINS, loads_error=request.query_params.get("loads_error", "")[:300],
-                          rfields=RI.FIELDS, rgroups=RI.GROUPS, rf=rdata or _report_prefill(g), report_missing=RI.missing(rdata) if lp.exists() else [],
+                          has_loads=lp.exists(), lf=form_from_loads_input(li_raw, DEFAULTS), snow=SNOW, wind=WIND, terrains=TERRAINS,
+                          pontoon_labels=PONTOON_LABELS, seismic_points=SEISMIC_POINTS, seismic_soils=SEISMIC_SOILS,
+                          loads_error=request.query_params.get("loads_error", "")[:300],
+                          clone_error=request.query_params.get("clone_error", "")[:300],
+                          rfields=RI.FIELDS, rgroups=RI.GROUPS, rf=rdata or _report_prefill(g, u), report_missing=RI.missing(rdata) if lp.exists() else [],
                           report_saved=rdata is not None, report_error=request.query_params.get("report_error", "")[:400],
                           has_preview=preview_ready(g.id),
                           files=_files(g.id) if g.status == "done" else [],
                           has_ansys_pkg=(gen_dir(g.id) / "result" / "ansys_model").exists() if g.status == "done" else False,
-                          agent_url=(f"ansysreport://run?server={(st.public_url or str(request.base_url)).rstrip('/')}&g={g.id}&t={agent_token(g.id)}"
-                                     if g.status == "done" else ""),
                           agent=agent_state(g.id) if g.status == "done" else None)
 
     @app.post("/g/{gid}/loads")
@@ -1063,9 +1255,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rp = gen_dir(gid) / "report_input.json"
         return json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
 
-    def _report_prefill(g) -> dict:
-        """Первое открытие: нормативные коэффициенты по умолчанию, тип резервуара из названия, радиус крыши из подъёма."""
+    def _report_prefill(g, u: User | None = None) -> dict:
+        """Первое открытие: нормативные коэффициенты по умолчанию, профиль исполнителя (white-label), тип резервуара, радиус крыши."""
         f = RI.defaults()
+        prof = _user_profile(u)
+        for k, v in prof.items():
+            if k == "number_prefix" or not v:
+                continue
+            if k in f:
+                f[k] = v
+        if prof.get("number_prefix") and not f.get("number"):
+            f["number"] = f"{prof['number_prefix']}{g.id:03d}"
         f["tank_name"] = g.title or ""
         try:
             li = json.loads((gen_dir(g.id) / "loads_input.json").read_text(encoding="utf-8"))
@@ -1307,7 +1507,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return Response(buf.getvalue(), media_type="application/zip",
                             headers={"Content-Disposition": f'attachment; filename="geometry_{g.id}.zip"'})
 
-    # --- помощник на компьютере заказчика: кнопка на сайте -> Ansys считает у него -> отчёт возвращается на сайт ---
+    # --- обмен с расчётным воркером (Ansys на сервере владельца) ---
     import hmac
     import hashlib
 
@@ -1356,16 +1556,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"error": "forbidden"}, status_code=403)
         body = await request.json()
         rec = {"stage": str(body.get("stage", ""))[:30], "message": str(body.get("message", ""))[:500], "updated": time.time()}
-        prev = agent_state(gid).get("stage")
+        prev_state = agent_state(gid)
+        prev = prev_state.get("stage")
+        notify: tuple[str, str, str] | None = None
+        refunded = False
         with Session() as db:
-            if rec["stage"] != prev:                                  # CRM: только смена этапа помощника
-                g = db.get(Generation, gid)
+            g = db.get(Generation, gid)
+            if rec["stage"] != prev:                                  # CRM: только смена этапа расчёта
                 kind = {"done": "job_done", "error": "job_error"}.get(rec["stage"], "agent")
                 crm.log(db, kind, user_id=g.user_id if g else None, commit=False, generation=gid, stage=rec["stage"], error=rec["message"] if kind == "job_error" else "")
-            if st.server_calc and rec["stage"] == "error":
-                _refund_generation_credit(db, gid)
+            if rec["stage"] == "error":
+                refunded = _refund_generation_credit(db, gid)
             _write_agent_status(gid, rec, db)
+            if rec["stage"] != prev and rec["stage"] in ("done", "error") and g:
+                u = db.get(User, g.user_id)
+                if u and u.email:
+                    origin = _site_origin(request)
+                    page_url = f"{origin}/g/{gid}"
+                    title = g.title or f"заказ №{gid}"
+                    if rec["stage"] == "done":
+                        from urllib.parse import quote
+                        lines = [f"Здравствуйте!\n\nТехнический отчёт по заказу №{gid} ({title}) готов.\n",
+                                 f"Страница заказа: {page_url}"]
+                        ready = [fn for fn in (prev_state.get("files") or []) if fn.lower().endswith((".docx", ".pdf", ".xlsx"))]
+                        if ready:
+                            lines.append("\nПрямые ссылки для скачивания:")
+                            for fn in ready:
+                                fl = fn.lower()
+                                lbl = "Word" if fl.endswith(".docx") else ("PDF" if fl.endswith(".pdf") else "Excel")
+                                lines.append(f"- {lbl} ({fn}): {origin}/g/{gid}/agent-files/{quote(fn)}")
+                        lines.append("\nANSYS REPORT")
+                        notify = (u.email, f"Технический отчёт готов (заказ №{gid}) — ANSYS REPORT", "\n".join(lines))
+                    else:
+                        refund_line = (
+                            "Списанная генерация возвращена на ваш счёт в личном кабинете."
+                            if refunded else
+                            "Если с вашего пакета была списана генерация, она автоматически возвращается на счёт."
+                        )
+                        err_text = (
+                            f"Здравствуйте!\n\nК сожалению, расчёт по заказу №{gid} ({title}) не завершился.\n"
+                            f"Мы уже получили уведомление и передали его инженерам.\n\n"
+                            f"{refund_line}\n\nСтраница заказа: {page_url}\n\nANSYS REPORT"
+                        )
+                        notify = (u.email, f"Расчёт по заказу №{gid} не завершился — ANSYS REPORT", err_text)
             db.commit()
+        if notify:
+            mailer.send(*notify)
         return JSONResponse({"ok": True})
 
     @app.post("/agent/{gid}/upload")
@@ -1443,11 +1679,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not f.exists():
             return HTMLResponse("Не найдено", status_code=404)
         return FileResponse(f, filename=f.name)
-
-    @app.get("/agent/setup", response_class=HTMLResponse)
-    def agent_setup(request: Request):
-        with Session() as db:
-            return render(request, "agent_setup.html", current_user(request, db))
 
     # --- оплата ---
     @app.get("/pay/fake/{pid}", response_class=HTMLResponse)

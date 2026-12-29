@@ -165,18 +165,36 @@ def fmt(x):
 
 def apdl_case(case):
     z = ("X", "Y", "Z")[AX]
+    h1_ax = (AX + 1) % 3
+    h2_ax = (AX + 2) % 3
+    h1 = ("X", "Y", "Z")[h1_ax]
+    h2 = ("X", "Y", "Z")[h2_ax]
     sign = -1.0 if FLIP else 1.0
+    pon_p = float(case.get("pontoon_mpa") or 0.0)
+    bot_f = float(case.get("bottom_force_n") or 0.0)
+    seis = case.get("seismic")
+    s_belts = (seis.get("belts") or []) if seis else []
     t = []
     t.append(u"! ANSYS REPORT: нагрузки случая '%s'. Давление: + изнутри наружу (грань 1, нормали наружу). FLIP=%s" % (case["name"], FLIP))
-    if case["gravity"]:
-        t.append(u"ACEL,%s,%s,%s" % tuple(fmt(L["gravity_mm_s2"]) if i == AX else u"0" for i in range(3)))
+    if case["gravity"] or seis:
+        ac = [0.0, 0.0, 0.0]
+        if case["gravity"]:
+            ac[AX] = float(L["gravity_mm_s2"])
+        if seis:
+            ac[h1_ax] = float(seis.get("a_i_g") or 0.0) * float(L["gravity_mm_s2"])
+        t.append(u"ACEL,%s,%s,%s" % (fmt(ac[0]), fmt(ac[1]), fmt(ac[2])))
     t.append(u"*DIM,wz_lo,ARRAY,%d\n*DIM,wz_hi,ARRAY,%d\n*DIM,wp,ARRAY,%d" % tuple([max(len(case["wind"]), 1)] * 3))
     for i, w in enumerate(case["wind"], 1):
         t.append(u"wz_lo(%d)=%s\nwz_hi(%d)=%s\nwp(%d)=%s" % (i, fmt(w["z_lo_mm"]), i, fmt(w["z_hi_mm"]), i, fmt(w["p_mpa"])))
+    if s_belts:
+        t.append(u"*DIM,sz_lo,ARRAY,%d\n*DIM,sz_hi,ARRAY,%d\n*DIM,sp,ARRAY,%d" % tuple([len(s_belts)] * 3))
+        for i, sb in enumerate(s_belts, 1):
+            t.append(u"sz_lo(%d)=%s\nsz_hi(%d)=%s\nsp(%d)=%s" % (i, fmt(sb["z_lo_mm"]), i, fmt(sb["z_hi_mm"]), i, fmt(sb["p_mpa"])))
     hy = case.get("hydro")
     grad = hy["gradient_mpa_mm"] if hy else 0.0
     zfs = hy["free_surface_mm"] if hy else 0.0
-    t.append(u"pu=%s\nproof=%s\ngrad=%s\nzfs=%s\nnw=%d\nsg=%s" % (fmt(case["uniform_mpa"]), fmt(case["roof_extra_mpa"]), fmt(grad), fmt(zfs), len(case["wind"]), fmt(sign)))
+    t.append(u"pu=%s\nproof=%s\ngrad=%s\nzfs=%s\nponp=%s\nnw=%d\nns=%d\nsg=%s" % (
+        fmt(case["uniform_mpa"]), fmt(case["roof_extra_mpa"]), fmt(grad), fmt(zfs), fmt(pon_p), len(case["wind"]), len(s_belts), fmt(sign)))
     body = [
         u"ALLSEL,ALL",
         u"%s" % (u"CMSEL,S,AR_WALL,NODE\nESLN,S,1\n" if ns_wall is not None else u""),
@@ -186,12 +204,22 @@ def apdl_case(case):
         u"  *GET,zc,ELEM,ee,CENT,%s" % z,
         u"  pv=pu",
         u"  *IF,grad,GT,0,AND,zc,LT,zfs,THEN",
-        u"    pv=pv+grad*(zfs-zc)",
+        u"    pv=pv+grad*(zfs-zc)+ponp",
         u"  *ENDIF",
         u"  *IF,nw,GT,0,THEN",
         u"    *DO,kk,1,nw",
         u"      *IF,zc,GE,wz_lo(kk),AND,zc,LT,wz_hi(kk),THEN",
         u"        pv=pv+wp(kk)",
+        u"      *ENDIF",
+        u"    *ENDDO",
+        u"  *ENDIF",
+        u"  *IF,ns,GT,0,THEN",
+        u"    *GET,xc_,ELEM,ee,CENT,%s" % h1,
+        u"    *GET,yc_,ELEM,ee,CENT,%s" % h2,
+        u"    cth_=COS(ATAN2(yc_,xc_))",
+        u"    *DO,kk,1,ns",
+        u"      *IF,zc,GE,sz_lo(kk),AND,zc,LT,sz_hi(kk),THEN",
+        u"        pv=pv+sp(kk)*cth_",
         u"      *ENDIF",
         u"    *ENDDO",
         u"  *ENDIF",
@@ -205,7 +233,7 @@ def apdl_case(case):
     if ns_roof is not None:
         t += [u"ALLSEL,ALL", u"CMSEL,S,AR_ROOF,NODE", u"ESLN,S,1", u"SFE,ALL,1,PRES,,sg*(pu%s)" % (u"" if roof_f else u"+proof")]
     if ns_bottom is not None and hy:
-        t += [u"ALLSEL,ALL", u"CMSEL,S,AR_BOTTOM,NODE", u"ESLN,S,1", u"SFE,ALL,1,PRES,,sg*(pu+grad*zfs)"]
+        t += [u"ALLSEL,ALL", u"CMSEL,S,AR_BOTTOM,NODE", u"ESLN,S,1", u"SFE,ALL,1,PRES,,sg*(pu+grad*zfs+ponp)"]
     # силы от масс оборудования и теплоизоляции (метал. конструкции модели учитываются самой моделью и ускорением)
     t.append(u"FCUM,ADD")                              # силы на общих узлах (кромка, границы поясов) складываются, а не заменяют друг друга
     top_f = snow_f
@@ -229,6 +257,9 @@ def apdl_case(case):
             else:
                 continue
             t += [u"*GET,nn,NODE,0,COUNT", u"*IF,nn,GT,0,THEN", u"fn=%s/nn" % fmt(-kg * g), u"F,ALL,F%s,fn" % z, u"*ENDIF"]
+    if bot_f and ns_bottom is not None:                    # вес понтона на стойках (опорожнённый резервуар)
+        t += [u"ALLSEL,ALL", u"CMSEL,S,AR_BOTTOM,NODE",
+              u"*GET,nn,NODE,0,COUNT", u"*IF,nn,GT,0,THEN", u"fn=%s/nn" % fmt(-bot_f), u"F,ALL,F%s,fn" % z, u"*ENDIF"]
     if top_f and ns_wall is not None:                     # как в эталоне Т-001: F, изоляция крыши и снег - на верхнюю кромку стенки
         t += [u"ALLSEL,ALL", u"CMSEL,S,AR_WALL,NODE", u"NSEL,R,LOC,%s,%s,%s" % (z, fmt(H - 1.0), fmt(H * 10.0)),
               u"*GET,nn,NODE,0,COUNT", u"*IF,nn,GT,0,THEN", u"fn=%s/nn" % fmt(-top_f), u"F,ALL,F%s,fn" % z, u"*ENDIF"]

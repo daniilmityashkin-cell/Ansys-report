@@ -33,6 +33,7 @@ class User(Base):
     company: Mapped[str | None] = mapped_column(String(200), nullable=True)
     email_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
     email_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    report_profile: Mapped[str | None] = mapped_column(Text, nullable=True)               # white-label профиль исполнителя (JSON)
     generations: Mapped[list["Generation"]] = relationship(back_populates="user")
 
     @property

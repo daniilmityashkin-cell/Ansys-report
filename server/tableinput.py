@@ -45,6 +45,51 @@ def require_thicknesses(project: dict) -> None:
         raise ValueError("Не заданы толщины поясов: " + ", ".join(map(str, miss)) + ". Введите толщину каждого пояса, мм (колонка «t, мм» на шаге 01): по паспорту резервуара или толщинометрии.")
 
 
+def _apply_thickness_text(project: dict, text: str) -> None:
+    """Обновляет толщины поясов project['bands'] из строки:
+    одно число ('12'), список по поясам ('16 14 12 ...') или диапазоны ('1-2=16; 3-12=12')."""
+    raw = (text or "").strip()
+    if not raw:
+        return
+    bands = project.get("bands") or []
+    n = len(bands)
+    if not n:
+        raise ValueError("В проекте нет поясов.")
+    if "=" in raw:
+        new_t = [str(b[1]) for b in bands]
+        for part in re.split(r"[;\n]+", raw):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(f"Неверный формат диапазона «{part}». Пример: 1-2=16; 3-12=12")
+            rng, val_s = [x.strip() for x in part.split("=", 1)]
+            val = number(val_s, f"Толщина ({part})")
+            if val <= 0:
+                raise ValueError(f"Толщина должна быть положительной ({part}).")
+            if "-" in rng:
+                a_s, b_s = [x.strip() for x in rng.split("-", 1)]
+                lo, hi = int(number(a_s, "Начало диапазона")), int(number(b_s, "Конец диапазона"))
+            else:
+                lo = hi = int(number(rng, "Номер пояса"))
+            if lo < 1 or hi > n or lo > hi:
+                raise ValueError(f"Диапазон поясов {rng} вне пределов 1…{n}.")
+            for k in range(lo - 1, hi):
+                new_t[k] = repr(val)
+        for k in range(n):
+            bands[k][1] = new_t[k]
+    else:
+        vals = parse_thicknesses(raw)
+        if len(vals) == 1:
+            for k in range(n):
+                bands[k][1] = repr(vals[0])
+        elif len(vals) == n:
+            for k in range(n):
+                bands[k][1] = repr(vals[k])
+        else:
+            raise ValueError(f"Указано {len(vals)} толщин, а поясов {n}. Укажите одно число, {n} чисел или диапазоны (1-2=16; 3-{n}=12).")
+
+
 def build_project(diameter: str, height: str, table: str, thicknesses: str, rows_are: str = "gens") -> dict:
     """rows_are: 'gens' - строки таблицы = образующие, столбцы = пояса (как в таблицах заказчика);
     'belts' - строки = пояса, столбцы = образующие. Отклонения в мм: + наружу, − внутрь.

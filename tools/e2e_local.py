@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 import argparse
-import html
 import json
 import os
 import re
@@ -44,7 +43,7 @@ def main() -> int:
     H = float(str(project["height"]).replace(",", "."))
     data = Path(tempfile.mkdtemp(prefix="e2e_data_"))
     env = {**os.environ, "ASR_DATA_DIR": str(data), "ASR_PORT": str(a.port), "ASR_SECRET": "e" * 32, "ASR_UNLIMITED_EMAILS": "e2e@example.com",
-           "ASR_PUBLIC_URL": f"http://127.0.0.1:{a.port}", "ASR_INLINE_JOBS": "0"}
+           "ASR_WORKER_TOKEN": "e2e-worker-token", "ASR_PUBLIC_URL": f"http://127.0.0.1:{a.port}", "ASR_INLINE_JOBS": "0"}
     log = open(data / "server.log", "w", encoding="utf-8")
     srv = subprocess.Popen([sys.executable, "-m", "server"], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{a.port}"
@@ -65,7 +64,6 @@ def main() -> int:
         r = s.post(base + "/studio/create", json={"csrf": tok, "title": "E2E " + Path(a.project).stem, "project": project, "struct_source": "project", "loads": {}})
         assert r.status_code == 200, "создание: " + r.text
         gurl = base + r.json()["url"]
-        gid = int(gurl.rsplit("/", 1)[1])
         print("расчёт создан:", gurl)
         page = s.get(gurl).text
         from server.loadsinput import DEFAULTS
@@ -96,16 +94,15 @@ def main() -> int:
                 break
             time.sleep(3)
         assert st["status"] == "done", "расчёт на сайте: " + str(st)
-        link = html.unescape(re.search(r'(ansysreport://run\?[^"\'<> ]+)', s.get(gurl).text).group(1))
-        print("модель готова (%.0f с). Ссылка помощника:" % (time.time() - t0), link)
+        print("модель готова (%.0f с), заказ в очереди расчётного сервера." % (time.time() - t0))
         if a.no_agent:
             return 0
         out = Path(a.out)
         out.mkdir(parents=True, exist_ok=True)
-        print("запускаю помощника (Ansys); журнал помощника: C:\\ansys_report_work\\agent.log")
-        subprocess.run([sys.executable, "-m", "ansys_report", "agent", link], cwd=ROOT, check=False)
+        print("запускаю воркер (Ansys); журнал воркера: C:\\ansys_report_work\\agent.log")
+        subprocess.run([sys.executable, "-m", "ansys_report", "worker", "--server", base, "--token", "e2e-worker-token", "--once"], cwd=ROOT, check=False)
         ag = s.get(f"{gurl}/agent.json").json()
-        print("состояние помощника:", ag.get("stage"), ag.get("message"))
+        print("состояние воркера:", ag.get("stage"), ag.get("message"))
         for name in ag.get("files") or []:
             rr = s.get(f"{gurl}/agent-files/{requests.utils.quote(name)}")
             (out / name).write_bytes(rr.content)

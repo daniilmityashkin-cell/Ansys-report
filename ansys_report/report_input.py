@@ -7,6 +7,7 @@ import datetime as _dt
 
 # (ключ, подпись, группа, тип: text|num|list, обязательное, значение по умолчанию, подсказка)
 FIELDS = [
+    ("org_name", "Организация на титульном листе (необязательно)", "Реквизиты", "text", False, "", "ООО «ЭкспертПром»"),
     ("number", "Номер отчёта", "Реквизиты", "text", True, "", "ТО-019-26"),
     ("year", "Год", "Реквизиты", "num", True, str(_dt.date.today().year), ""),
     ("executor_position", "Должность исполнителя", "Реквизиты", "text", False, "", "Доцент кафедры …"),
@@ -102,7 +103,7 @@ def report_data(data: dict, loads_input: dict | None = None) -> dict:
     """Числа для Таблицы 1, Таблицы 3 и раздела 4 (уходят в project.yaml как report_data)."""
     L = loads_input or {}
     n = lambda k: _num(data[k]) if str(data.get(k, "")).strip() else None
-    return {
+    out = {
         "steel": {"name": data.get("steel_name", ""), "standard": data.get("steel_standard", ""), "density": n("steel_density"),
                   "young_modulus_mpa": n("steel_e_mpa"), "poisson": n("steel_poisson"), "ultimate_mpa": n("steel_ultimate_mpa"),
                   "yield_mpa": n("steel_yield_mpa"), "elongation_pct": n("elongation_pct"), "thickness_range": data.get("steel_thickness_range", "")},
@@ -114,13 +115,24 @@ def report_data(data: dict, loads_input: dict | None = None) -> dict:
         "product_density_kg_m3": float(L["product_density_t_m3"]) * 1000.0 if L.get("product_density_t_m3") else None,
         "fill_level_mm": float(L["fill_height_m"]) * 1000.0 if L.get("fill_height_m") else None,
     }
+    if L and (L.get("pontoon_enabled") or (str(L.get("pontoon_type") or "none").lower() != "none") or int(float(L.get("seismic_points") or 0)) > 0):
+        try:
+            from .loads.rvs_loads import compute as _compute_loads
+            res = _compute_loads(L)
+            if (res.get("pontoon") or {}).get("enabled"):
+                out["pontoon"] = res["pontoon"]
+            if (res.get("seismic") or {}).get("enabled"):
+                out["seismic"] = res["seismic"]
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 def anketa(data: dict, loads_input: dict | None = None) -> dict:
     """Поля anketa.json пакета (подставляются в project.yaml) + report_data одной строкой JSON."""
     import json
     title = f"Резервуара {data.get('tank_name', '')}" + (f" №{data['tag']}" if data.get("tag") else "") + " на прочность и устойчивость"
-    a = {"number": data.get("number", ""), "year": data.get("year", ""), "title": title,
+    a = {"org_name": data.get("org_name", ""), "number": data.get("number", ""), "year": data.get("year", ""), "title": title,
          "executor_position": data.get("executor_position", ""), "executor_name": data.get("executor_name", ""),
          "contractor": data.get("contractor", ""), "phone": data.get("phone", ""),
          "tank_name": data.get("tank_name", ""), "tag": data.get("tag", ""), "site": data.get("site", ""), "site_number": data.get("site_number", ""),

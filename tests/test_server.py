@@ -486,38 +486,44 @@ def test_unlimited_account(tmp_path):
 
 
 def test_agent_flow(tmp_path):
-    """Режим «Ansys у заказчика» (ASR_SERVER_CALC=0): ссылка на помощника, скачивание пакета по токену, статус и загрузка отчёта обратно."""
-    import re as _re
-    site = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32, server_calc=False))
+    """Серверный воркер: нет ansysreport:// и /agent/setup, пакет/статус/загрузка работают по токену из /worker/next."""
+    site = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32))
     c = TestClient(site)
     register(c)
-    gen = new_generation(c).headers["location"]
-    pay = c.post(gen + "/pay", data={"csrf": csrf_of(c, gen)}, follow_redirects=False).headers["location"]
-    c.post(pay, data={"csrf": csrf_of(c, pay)}, follow_redirects=False)
+    tok_f = csrf_of(c, "/new/table")
+    data = {"csrf": tok_f, "title": "РВС-Воркер", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+            "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+            "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+            "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+    gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+    _pay_fake(c, gen)
     page = c.get(gen).text
-    m = _re.search(r'href="(ansysreport://run\?server=([^&]+)&amp;g=(\d+)&amp;t=([0-9a-f]+))"', page)
-    assert m, "на странице нет ссылки помощника"
-    gid, tok = int(m.group(3)), m.group(4)
-    assert c.get(f"/agent/{gid}/package.zip?t=bad").status_code == 404                    # без верного токена пакет не отдаётся
-    assert c.post(f"/agent/{gid}/status?t=bad", json={"stage": "x"}).status_code == 403
-    assert c.post(f"/agent/{gid}/status?t={tok}", json={"stage": "solve", "message": "считаю"}).json() == {"ok": True}
-    up = c.post(f"/agent/{gid}/upload?t={tok}", files={"file": ("Report.docx", b"docx-bytes")})
+    assert "ansysreport://" not in page
+    assert c.get("/agent/setup").status_code == 404
+    gid = int(gen.rsplit("/", 1)[1])
+    w = TestClient(site)
+    H = {"Authorization": f"Bearer {site.state.settings.worker_token}"}
+    job = w.post("/worker/next", headers=H).json()
+    assert job["gid"] == gid
+    tok = job["t"]
+    assert w.get(f"/agent/{gid}/package.zip?t=bad").status_code == 404                    # без верного токена пакет не отдаётся
+    assert w.post(f"/agent/{gid}/status?t=bad", json={"stage": "x"}).status_code == 403
+    assert w.post(f"/agent/{gid}/status?t={tok}", json={"stage": "solve", "message": "считаю"}).json() == {"ok": True}
+    up = w.post(f"/agent/{gid}/upload?t={tok}", files={"file": ("Report.docx", b"docx-bytes")})
     assert up.status_code == 200
-    assert c.post(f"/agent/{gid}/upload?t={tok}", files={"file": ("evil.exe", b"x")}).status_code == 400
+    assert w.post(f"/agent/{gid}/upload?t={tok}", files={"file": ("evil.exe", b"x")}).status_code == 400
     st = c.get(f"/g/{gid}/agent.json").json()
     assert st["stage"] == "solve" and st["files"] == ["Report.docx"]
     assert c.get(f"/g/{gid}/agent-files/Report.docx").content == b"docx-bytes"
     assert TestClient(site).get(f"/g/{gid}/agent-files/Report.docx").status_code in (303, 404)   # чужой не скачает
-    assert "Помощник для Ansys" in c.get("/agent/setup").text
 
 
-def test_agent_link_parse():
-    from ansys_report.agent import parse_link
-    p = parse_link("ansysreport://run?server=https://x.example/&g=5&t=abc")
-    assert p == {"server": "https://x.example", "gid": 5, "token": "abc"}
-    assert parse_link("ansysreport://run/?server=http://127.0.0.1:8000&amp;g=8&amp;t=ab")["gid"] == 8        # экранированные амперсанды
-    with pytest.raises(ValueError):
-        parse_link("http://evil/?server=1&g=1&t=1")
+def test_agent_client_helper_removed(tmp_path):
+    from ansys_report import agent
+    for name in ("parse_link", "run", "launch", "install"):
+        assert not hasattr(agent, name)
+    site = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="t" * 32))
+    assert TestClient(site).get("/agent/setup").status_code == 404
 
 
 def test_studio_create_from_wizard(site):
@@ -706,38 +712,29 @@ def test_server_calc_queue(site):
 
 
 def test_worker_error_refunds_credit_once(tmp_path):
-    """При server_calc=True ошибка воркера возвращает кредит ровно 1 раз; при server_calc=False - не возвращает."""
-    def make_case(sub, server_calc):
-        app = create_app(Settings(data_dir=tmp_path / sub, inline_jobs=True, secret_key="t" * 32, server_calc=server_calc))
-        c = TestClient(app)
-        register(c)
-        _buy_pack(c, 10)
-        tok = csrf_of(c, "/new/table")
-        data = {"csrf": tok, "title": "РВС-Р", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
-                "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
-                "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
-                "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
-        gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
-        _pay_fake(c, gen)
-        return app, c, gen
-    app_s, cs, gs = make_case("srv", True)
-    gids = int(gs.rsplit("/", 1)[1])
-    with app_s.state.Session() as db:
+    """Ошибка воркера возвращает кредит из пакета ровно 1 раз даже при повторном stage='error'."""
+    app = create_app(Settings(data_dir=tmp_path / "srv", inline_jobs=True, secret_key="t" * 32))
+    c = TestClient(app)
+    register(c)
+    _buy_pack(c, 10)
+    tok = csrf_of(c, "/new/table")
+    data = {"csrf": tok, "title": "РВС-Р", "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+            "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+            "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+            "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": ""}
+    gen = c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+    _pay_fake(c, gen)
+    gid = int(gen.rsplit("/", 1)[1])
+    with app.state.Session() as db:
         from server.models import User, Generation
-        assert db.query(User).one().credits == 9 and db.get(Generation, gids).charged == "credit"
-    H = {"Authorization": f"Bearer {app_s.state.settings.worker_token}"}
-    job = TestClient(app_s).post("/worker/next", headers=H).json()
-    TestClient(app_s).post(f"/agent/{gids}/status?t={job['t']}", json={"stage": "error", "message": "boom"})
-    TestClient(app_s).post(f"/agent/{gids}/status?t={job['t']}", json={"stage": "error", "message": "boom2"})
-    with app_s.state.Session() as db:
+        assert db.query(User).one().credits == 9 and db.get(Generation, gid).charged == "credit"
+    H = {"Authorization": f"Bearer {app.state.settings.worker_token}"}
+    job = TestClient(app).post("/worker/next", headers=H).json()
+    TestClient(app).post(f"/agent/{gid}/status?t={job['t']}", json={"stage": "error", "message": "boom"})
+    TestClient(app).post(f"/agent/{gid}/status?t={job['t']}", json={"stage": "error", "message": "boom2"})
+    with app.state.Session() as db:
         from server.models import User, Generation
-        assert db.query(User).one().credits == 10 and db.get(Generation, gids).charged == "refunded"
-    app_c, cc, gc = make_case("cli", False)
-    m = re.search(r'href="ansysreport://run\?[^"]*g=(\d+)&amp;t=([0-9a-f]+)"', cc.get(gc).text)
-    TestClient(app_c).post(f"/agent/{m.group(1)}/status?t={m.group(2)}", json={"stage": "error", "message": "client err"})
-    with app_c.state.Session() as db:
-        from server.models import User
-        assert db.query(User).one().credits == 9
+        assert db.query(User).one().credits == 10 and db.get(Generation, gid).charged == "refunded"
 
 
 def test_login_limiter_uses_client_ip_and_evicts(tmp_path):
@@ -1179,6 +1176,181 @@ def test_backup_includes_keys_and_db(tmp_path):
     with zipfile.ZipFile(out) as z:
         names = set(z.namelist())
     assert {"site.db", "secret.key", "worker_token.txt", "generations/1/input.json"} <= names
+
+
+def _new_table_with_loads(c, title="РВС-Тест", extra=None):
+    tok = csrf_of(c, "/new/table")
+    data = {
+        "csrf": tok, "title": title, "diameter": "28.5", "height": "18", "thicknesses": "13 12 11", "rows_are": "gens",
+        "table": "-10\t-9\t-6\n-12\t-23\t-27\n1\t-5\t-20\n60\t60\t52\n53\t64\t73",
+        "l_on": "1", "l_density": "1", "l_fill": "16", "l_hydro": "16", "l_overp": "0", "l_vac": "0", "l_snow": "IV", "l_wind": "II",
+        "l_terrain": "A", "l_roof_rise": "3", "l_deck": "4", "l_ryn": "345", "l_ins_t": "0", "l_ins_rho": "140", "l_equipment": "",
+    }
+    if extra:
+        data.update(extra)
+    return c.post("/new/table", data=data, follow_redirects=False).headers["location"]
+
+
+def test_worker_done_and_error_send_email_notifications(tmp_path):
+    """Воркер при переходе в done шлёт письмо со ссылками Word/PDF (без дублей), при error — письмо о возврате кредита (без дублей)."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="m" * 32, mail_inline=True, public_url="https://ansys.test"))
+    c = TestClient(app)
+    register(c, email="notify@example.com")
+    _buy_pack(c, 10)
+    H = {"Authorization": f"Bearer {app.state.settings.worker_token}"}
+
+    # 1. done + Word/PDF
+    g1 = _new_table_with_loads(c, "РВС-Почта-1")
+    gid1 = int(g1.rsplit("/", 1)[1])
+    _pay_fake(c, g1)
+    job1 = TestClient(app).post("/worker/next", headers=H).json()
+    assert job1["gid"] == gid1
+    TestClient(app).post(f"/agent/{gid1}/upload?t={job1['t']}", files={"file": ("Отчёт.docx", b"PK\x03\x04")})
+    TestClient(app).post(f"/agent/{gid1}/upload?t={job1['t']}", files={"file": ("report.pdf", b"%PDF-1.4")})
+    app.state.mail_outbox.clear()
+    TestClient(app).post(f"/agent/{gid1}/status?t={job1['t']}", json={"stage": "done", "message": "OK"})
+    TestClient(app).post(f"/agent/{gid1}/status?t={job1['t']}", json={"stage": "done", "message": "OK"})
+    assert len(app.state.mail_outbox) == 1
+    to, subject, body = app.state.mail_outbox[0]
+    assert to == "notify@example.com" and f"заказ №{gid1}" in subject
+    assert f"https://ansys.test/g/{gid1}" in body
+    assert "report.pdf" in body and f"/g/{gid1}/agent-files/" in body
+
+    # 2. error + возврат кредита
+    g2 = _new_table_with_loads(c, "РВС-Почта-2")
+    gid2 = int(g2.rsplit("/", 1)[1])
+    _pay_fake(c, g2)
+    job2 = TestClient(app).post("/worker/next", headers=H).json()
+    assert job2["gid"] == gid2
+    app.state.mail_outbox.clear()
+    TestClient(app).post(f"/agent/{gid2}/status?t={job2['t']}", json={"stage": "error", "message": "crash"})
+    TestClient(app).post(f"/agent/{gid2}/status?t={job2['t']}", json={"stage": "error", "message": "crash2"})
+    assert len(app.state.mail_outbox) == 1
+    eto, esubject, ebody = app.state.mail_outbox[0]
+    assert eto == "notify@example.com" and "не завершился" in esubject
+    assert "возвращена" in ebody
+
+
+def test_whitelabel_executor_profile_prefills_report_and_title(tmp_path):
+    """Профиль исполнителя сохраняется в /cabinet/profile, валидирует сталь и предзаполняет новые заказы (включая org_name и префикс)."""
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="p" * 32))
+    c = TestClient(app)
+    register(c, email="org@example.com")
+    tok = csrf_of(c, "/cabinet")
+
+    # Некорректная сталь отклоняется (σт >= σв)
+    bad = c.post("/cabinet/profile", data={
+        "csrf": tok, "org_name": "ООО «ПлохаяСталь»", "steel_yield_mpa": "500", "steel_ultimate_mpa": "400",
+    }, follow_redirects=False)
+    assert bad.status_code == 303 and "profile_error=" in bad.headers["location"]
+
+    ok = c.post("/cabinet/profile", data={
+        "csrf": tok, "org_name": "ООО «Диагностика-Н»", "number_prefix": "ЭПБ-26-",
+        "executor_position": "Главный эксперт", "executor_name": "Сидоров С. С.",
+        "contractor": "ООО «Диагностика-Н», лицензия ЭПБ", "phone": "+7 912 345-67-89",
+        "steel_name": "16Г2АФ", "steel_standard": "ГОСТ 19281-2014", "steel_density": "7850",
+        "steel_e_mpa": "206000", "steel_poisson": "0,3", "steel_ultimate_mpa": "590",
+        "steel_yield_mpa": "440", "elongation_pct": "19", "steel_thickness_range": "10-32",
+    }, follow_redirects=False)
+    assert ok.status_code == 303 and "profile_saved=1" in ok.headers["location"]
+
+    with app.state.Session() as db:
+        from server.models import User
+        u = db.query(User).filter(User.email == "org@example.com").one()
+        assert u.company == "ООО «Диагностика-Н»" and u.phone == "+7 912 345-67-89"
+
+    gen = _new_table_with_loads(c, "РВС-Профиль")
+    gid = int(gen.rsplit("/", 1)[1])
+    page = c.get(gen).text
+    assert 'name="r_org_name" value="ООО «Диагностика-Н»"' in page
+    assert f'name="r_number" value="ЭПБ-26-{gid:03d}"' in page
+    assert 'name="r_executor_name" value="Сидоров С. С."' in page
+    assert 'name="r_steel_name" value="16Г2АФ"' in page
+
+
+def test_clone_generation_with_fill_and_thickness_override(tmp_path):
+    """POST /g/{gid}/clone создаёт новый черновик с переопределённым наливом/плотностью/толщинами и копирует report_input; from_gid переносит данные из студии."""
+    import json as _json
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="c" * 32))
+    c = TestClient(app)
+    register(c, email="clone@example.com")
+    gen = _new_table_with_loads(c, "РВС-Исходный")
+    gid = int(gen.rsplit("/", 1)[1])
+    _report_data(c, gen)
+
+    # Ошибочный диапазон толщин отклоняется с понятным сообщением
+    bad = c.post(f"{gen}/clone", data={"csrf": csrf_of(c, gen), "thicknesses": "1-9=16"}, follow_redirects=False)
+    assert bad.status_code == 303 and "clone_error=" in bad.headers["location"]
+
+    # Успешное клонирование с переопределениями
+    r = c.post(f"{gen}/clone", data={
+        "csrf": csrf_of(c, gen), "title": "РВС-Копия", "fill_m": "12.5", "density_t_m3": "0.85",
+        "thicknesses": "1-2=16; 3=12",
+    }, follow_redirects=False)
+    assert r.status_code == 303 and f"?cloned={gid}" in r.headers["location"]
+    new_url = r.headers["location"].split("?")[0]
+    new_gid = int(new_url.rsplit("/", 1)[1])
+    assert new_gid != gid
+
+    src_li = _json.loads((tmp_path / "generations" / str(gid) / "loads_input.json").read_text(encoding="utf-8"))
+    dst_li = _json.loads((tmp_path / "generations" / str(new_gid) / "loads_input.json").read_text(encoding="utf-8"))
+    assert src_li["fill_height_m"] == 16 and src_li["thicknesses_mm"] == [13.0, 12.0, 11.0]
+    assert dst_li["fill_height_m"] == 12.5 and dst_li["product_density_t_m3"] == 0.85 and dst_li["thicknesses_mm"] == [16.0, 16.0, 12.0]
+    assert (tmp_path / "generations" / str(new_gid) / "report_input.json").exists()
+    assert "Создана копия заказа" in c.get(r.headers["location"]).text
+
+    # /studio/create с from_gid переносит report_input.json и адаптирует loads_input.json
+    st_html = c.get("/studio").text
+    tok_s = re.search(r'data-csrf="([^"]+)"', st_html).group(1)
+    src_proj = _json.loads((tmp_path / "generations" / str(gid) / "input.json").read_text(encoding="utf-8"))
+    src_proj["bands"][0][1] = "15"
+    sr = c.post("/studio/create", json={"csrf": tok_s, "title": "РВС-ИзСтудии", "project": src_proj, "struct_source": "project", "loads": {}, "from_gid": gid})
+    assert sr.status_code == 200, sr.text
+    s_gid = int(sr.json()["url"].rsplit("/", 1)[1])
+    assert (tmp_path / "generations" / str(s_gid) / "report_input.json").exists()
+    s_li = _json.loads((tmp_path / "generations" / str(s_gid) / "loads_input.json").read_text(encoding="utf-8"))
+    assert s_li["thicknesses_mm"][0] == 15.0
+
+
+def test_demo_one_click_and_sample_pdf_docx(tmp_path):
+    """Гость может открыть /studio?demo=1, скачать /demo/project.json и образцы PDF/DOCX; залогиненный создаёт демо-заказ в 1 клик."""
+    import io as _io
+    import docx as _docx
+
+    app = create_app(Settings(data_dir=tmp_path, inline_jobs=True, secret_key="d" * 32))
+    guest = TestClient(app)
+
+    assert guest.get("/studio", follow_redirects=False).status_code == 303
+    assert guest.get("/studio?demo=1").status_code == 200
+    dj = guest.get("/demo/project.json")
+    assert dj.status_code == 200 and len(dj.json()["project"]["bands"]) == 12
+    assert "Демо-проект в 1 клик" in guest.get("/").text and "/sample-report.pdf" in guest.get("/").text
+
+    # Гость на POST /demo/start уходит в /studio?demo=1
+    gr = guest.post("/demo/start", data={"csrf": csrf_of(guest, "/")}, follow_redirects=False)
+    assert gr.status_code == 303 and gr.headers["location"] == "/studio?demo=1"
+
+    # Образцы PDF и DOCX
+    pdf = guest.get("/sample-report.pdf")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+    assert "application/pdf" in pdf.headers["content-type"]
+    dx = guest.get("/sample-report.docx")
+    assert dx.status_code == 200 and dx.content.startswith(b"PK")
+    doc = _docx.Document(_io.BytesIO(dx.content))
+    text = "\n".join(p.text for p in doc.paragraphs)
+    assert "[Рисунок не найден:" not in text and "ООО «ЭкспертПром»" in text
+
+    # Залогиненный пользователь: 1-клик создаёт готовый черновик с нагрузками и report_input
+    c = TestClient(app)
+    register(c, email="demo@example.com")
+    r = c.post("/demo/start", data={"csrf": csrf_of(c, "/")}, follow_redirects=False)
+    assert r.status_code == 303 and "?demo=1" in r.headers["location"]
+    g_url = r.headers["location"].split("?")[0]
+    page = c.get(r.headers["location"]).text
+    assert "Демо-проект загружен" in page and "РВС-10000" in page
+    gid = int(g_url.rsplit("/", 1)[1])
+    assert (tmp_path / "generations" / str(gid) / "loads_input.json").exists()
+    assert (tmp_path / "generations" / str(gid) / "report_input.json").exists()
 
 
 

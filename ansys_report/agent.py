@@ -1,5 +1,6 @@
-"""Помощник на компьютере заказчика: ссылка ansysreport://run?... с сайта -> скачать пакет -> Ansys строит модель и считает ->
-отчёт собирается -> файлы отправляются обратно на сайт. Установка ссылки (один раз): python -m ansys_report agent --install"""
+"""Расчётный воркер (Ansys на сервере владельца): забирает оплаченный заказ из очереди сайта -> скачивает пакет ->
+Ansys строит модель и считает -> отчёт собирается -> файлы загружаются обратно на сайт.
+Запуск: python -m ansys_report worker --server https://сайт --token <ASR_WORKER_TOKEN>"""
 from __future__ import annotations
 import json
 import os
@@ -18,11 +19,11 @@ SKIP_DIAG = {"AR_NODIAG": "1", "AR_NOPAUSE": "1"}
 DEFAULT_BAT_TIMEOUT_S = 7200  # 2 часа на шаг Ansys; 0 — без ограничения
 
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)       # дочерние процессы без окна консоли (заказчик не должен видеть чёрные окна)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)       # дочерние процессы без окна консоли
 
 
 def say(msg: str) -> None:
-    """Печатает в окно (если оно есть) и дописывает в журнал помощника (C:\\ansys_report_work\\agent.log)."""
+    """Печатает в консоль (если она есть) и дописывает в журнал воркера (C:\\ansys_report_work\\agent.log)."""
     try:
         if sys.stdout:                                  # под pythonw консоли нет
             print(msg, flush=True)
@@ -34,18 +35,6 @@ def say(msg: str) -> None:
             f.write(msg + "\n")
     except OSError:
         pass
-
-
-def parse_link(link: str) -> dict:
-    import html
-    link = html.unescape(link.strip().strip('"'))          # на случай «&amp;» вместо «&»
-    q = urllib.parse.urlparse(link)
-    p = {k: v[0] for k, v in urllib.parse.parse_qs(q.query).items()}
-    if q.scheme != "ansysreport" or not {"server", "g", "t"} <= set(p):
-        raise ValueError("Неверная ссылка помощника")
-    if not p["server"].startswith(("http://", "https://")):
-        raise ValueError("Неверный адрес сервера")
-    return {"server": p["server"].rstrip("/"), "gid": int(p["g"]), "token": p["t"]}
 
 
 class Site:
@@ -159,25 +148,6 @@ def _run_bat(bat: Path, env_extra: dict, timeout: int | None = None) -> int:
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"{bat.name} превысил таймаут ({timeout} с) и был остановлен") from e
-
-
-def run(link: str) -> int:
-    say(f"Запуск помощника: {link[:80]}…")
-    info = parse_link(link)
-    site = Site(info["server"], info["gid"], info["token"])
-    lock = _take_lock()
-    if lock is None:                     # второй расчёт в ту же рабочую папку испортил бы первый (общие model, ideal, timing.log)
-        busy = "На этом компьютере уже идёт расчёт в Ansys - дождитесь его окончания и нажмите «Собрать отчёт» ещё раз."
-        site.status("error", busy)
-        say(busy)
-        return 1
-    try:
-        return _run(info, site)
-    finally:
-        try:
-            lock.unlink()
-        except OSError:
-            pass
 
 
 def _pid_alive(pid: int) -> bool:
@@ -399,46 +369,3 @@ def worker(server: str, token: str, interval: float = 15.0, once: bool = False, 
         if job:
             continue
         time.sleep(interval)
-
-
-def _pythonw() -> str:
-    """pythonw.exe рядом с текущим python.exe (запуск без окна консоли); если нет - обычный python."""
-    exe = Path(sys.executable)
-    w = exe.with_name("pythonw.exe")
-    return str(w if w.exists() else exe)
-
-
-def popup(title: str, text: str) -> None:
-    """Окно сообщения Windows (когда консоли нет и показать ошибку иначе нечем)."""
-    try:
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
-    except Exception:      # noqa: BLE001
-        pass
-
-
-def launch(link: str) -> int:
-    """Точка входа для ссылки ansysreport:// из браузера: работает без окна консоли; при ошибке - окно сообщения и журнал."""
-    try:
-        return run(link)
-    except Exception as e:      # noqa: BLE001
-        say(f"Ошибка запуска: {e}")
-        popup("ANSYS REPORT", f"Помощник не смог выполнить расчёт:\n{e}\n\nПодробности: {WORK / 'agent.log'}")
-        return 1
-
-
-def install() -> int:
-    """Регистрирует ссылки ansysreport:// для текущего пользователя Windows (без прав администратора).
-    Помощник запускается через pythonw (без окна консоли) из папки программы; ошибки показываются окном сообщения и пишутся в agent.log."""
-    import winreg
-    home = str(Path(__file__).resolve().parent.parent)
-    boot = ("import os, sys; os.chdir(r'%s'); sys.path.insert(0, r'%s'); "
-            "from ansys_report import agent; sys.exit(agent.launch(sys.argv[1]))") % (home, home)
-    cmd = f'"{_pythonw()}" -c "{boot}" "%1"'
-    key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\ansysreport")
-    winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:ANSYS REPORT")
-    winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
-    winreg.SetValue(winreg.HKEY_CURRENT_USER, r"Software\Classes\ansysreport\shell\open\command", winreg.REG_SZ, cmd)
-    print("Готово: ссылки «Собрать отчёт в Ansys» на сайте теперь открывают помощника без окон.")
-    print("Команда запуска:", cmd)
-    return 0

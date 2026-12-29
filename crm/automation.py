@@ -17,7 +17,7 @@ SITE_LABELS = {"register": "Зарегистрировался на сайте",
                "pay_start": "Нажал «Собрать отчёт» (заказ №{generation})", "pack_start": "Выбрал пакет {qty} генераций ({amount} ₽)",
                "paid": "Оплата {amount} ₽: {what} ({provider}{method})", "files_ready": "Модель и файлы подготовлены, заказ №{generation} в очереди на расчёт", "job_done": "Технический отчёт готов (заказ №{generation})",
                "job_error": "Ошибка расчёта (заказ №{generation}): {error}", "download": "Скачал файлы (заказ №{generation})",
-               "agent": "Помощник Ansys: {stage} (заказ №{generation})", "credits": "Выданы генерации: {qty}",
+               "agent": "Расчётный сервер Ansys: {stage} (заказ №{generation})", "credits": "Выданы генерации: {qty}",
                "credit_refund": "Возврат генерации при ошибке (заказ №{generation})",
                "password_reset_request": "Запросил сброс пароля", "password_reset": "Сбросил пароль",
                "email_verified": "Подтвердил почту", "lead": "Заявка с сайта"}

@@ -14,9 +14,9 @@
 <div class="card">{% if rows %}<div class="tablewrap"><table><tr><th>№</th><th>Название</th><th>Дата</th><th>Статус</th><th>Файлы / действия</th></tr>
 {% for r in rows %}{% set g = r.g %}<tr><td><a href="/g/{{ g.id }}">{{ g.id }}</a></td><td><a href="/g/{{ g.id }}">{{ g.title }}</a></td><td>{{ g.created.strftime('%d.%m.%Y %H:%M') }}</td>
 <td><span class="tag {{ r.tag }}">{{ r.label }}</span></td>
-<td>{% if r.report_files %}{% for fn, lbl in r.report_files %}<a href="/g/{{ g.id }}/agent-files/{{ fn|urlencode }}">{{ lbl }}</a>{% if not loop.last %} · {% endif %}{% endfor %}
-{% elif g.status == 'draft' %}<form method="post" action="/g/{{ g.id }}/delete" style="display:inline" onsubmit="return confirm('Удалить черновик №{{ g.id }}?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Удалить</button></form>
-{% else %}<a href="/g/{{ g.id }}" class="muted">Открыть</a>{% endif %}</td></tr>{% endfor %}</table></div>
+<td>{% if r.report_files %}{% for fn, lbl in r.report_files %}<a href="/g/{{ g.id }}/agent-files/{{ fn|urlencode }}">{{ lbl }}</a>{% if not loop.last %} · {% endif %}{% endfor %} · <form method="post" action="/g/{{ g.id }}/clone" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Дублировать</button></form>
+{% elif g.status == 'draft' %}<form method="post" action="/g/{{ g.id }}/clone" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Дублировать</button></form> · <form method="post" action="/g/{{ g.id }}/delete" style="display:inline" onsubmit="return confirm('Удалить черновик №{{ g.id }}?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Удалить</button></form>
+{% else %}<a href="/g/{{ g.id }}" class="muted">Открыть</a> · <form method="post" action="/g/{{ g.id }}/clone" style="display:inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="linkbtn muted" style="font-size:13px">Дублировать</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
 {% else %}<p class="muted">Генераций пока нет.</p>{% endif %}</div>
 {% if invoices %}
 <div class="card"><h2>Мои запросы счетов (B2B)</h2><div class="tablewrap"><table><tr><th>№</th><th>Дата</th><th>Организация</th><th>Тариф</th><th>Статус</th></tr>
@@ -24,4 +24,52 @@
 <td>{% if ir.kind == 'pack' %}Пакет {{ ir.qty }} ген.{% elif ir.kind == 'generation' %}1 генерация{% else %}Индивидуальный{% endif %}{% if ir.amount_rub %} ({{ ir.amount_rub|rub }} ₽){% endif %}</td>
 <td><span class="tag {{ 'done' if ir.status == 'paid' else ('error' if ir.status == 'canceled' else 'running') }}">{{ {'new':'на рассмотрении','invoiced':'счёт выставлен','paid':'оплачен','canceled':'отменён'}.get(ir.status, ir.status) }}</span></td></tr>{% endfor %}
 </table></div></div>
-{% endif %}{% endblock %}
+{% endif %}
+<details class="card blk" id="profile-box"{% if profile_saved or profile_error %} open{% endif %} style="margin-top:18px">
+<summary style="cursor:pointer;font-weight:700;font-size:16px">Профиль исполнителя (автозаполнение отчётов)</summary>
+<p class="sub" style="margin-top:8px">Сохраните реквизиты вашей экспертной организации, префикс нумерации и типовые свойства стали — они будут автоматически подставляться в каждый новый заказ в разделе «Данные для отчёта».</p>
+{% if profile_saved %}<div class="okbox">Профиль исполнителя сохранён.</div>{% endif %}
+{% if profile_error %}<div class="err">{{ profile_error }}</div>{% endif %}
+<form method="post" action="/cabinet/profile" id="profile-form"><input type="hidden" name="csrf" value="{{ csrf }}">
+<h3 style="margin:12px 0 6px">Реквизиты (White-label)</h3>
+<div class="grid">
+<div><label>Организация на титульном листе</label><input type="text" name="org_name" value="{{ profile.get('org_name', '') }}" placeholder="ООО «ЭкспертПром»"></div>
+<div><label>Префикс номера отчёта</label><input type="text" name="number_prefix" value="{{ profile.get('number_prefix', '') }}" placeholder="ТО-2026-"></div>
+<div><label>Должность исполнителя</label><input type="text" name="executor_position" value="{{ profile.get('executor_position', '') }}" placeholder="Главный эксперт"></div>
+<div><label>Исполнитель (Фамилия И. О.)</label><input type="text" name="executor_name" value="{{ profile.get('executor_name', '') }}" placeholder="Иванов И. И."></div>
+<div><label>Телефон подрядчика</label><input type="text" name="phone" value="{{ profile.get('phone', '') }}" placeholder="+7 900 000-00-00"></div>
+</div>
+<label>Сведения о подрядчике (раздел 1.2)</label>
+<textarea name="contractor" style="min-height:70px" placeholder="Расчёт выполнен специалистами ООО «…», свидетельство ЭПБ …">{{ profile.get('contractor', '') }}</textarea>
+<h3 style="margin:14px 0 6px">Сталь по умолчанию</h3>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<button type="button" class="btn light" style="padding:6px 12px;font-size:13px" onclick="fillSteel('09Г2С')">09Г2С (ГОСТ 19281)</button>
+<button type="button" class="btn light" style="padding:6px 12px;font-size:13px" onclick="fillSteel('Ст3сп5')">Ст3сп5 (ГОСТ 380)</button>
+<button type="button" class="btn light" style="padding:6px 12px;font-size:13px" onclick="fillSteel('16Г2АФ')">16Г2АФ (ГОСТ 19281)</button>
+</div>
+<div class="grid">
+<div><label>Марка стали</label><input type="text" name="steel_name" value="{{ profile.get('steel_name', '') }}" placeholder="09Г2С"></div>
+<div><label>Стандарт на сталь</label><input type="text" name="steel_standard" value="{{ profile.get('steel_standard', '') }}" placeholder="ГОСТ 19281-2014"></div>
+<div><label>Плотность, кг/м³</label><input type="text" name="steel_density" value="{{ profile.get('steel_density', '') }}" placeholder="7850"></div>
+<div><label>Модуль Юнга, МПа</label><input type="text" name="steel_e_mpa" value="{{ profile.get('steel_e_mpa', '') }}" placeholder="206000"></div>
+<div><label>Коэффициент Пуассона</label><input type="text" name="steel_poisson" value="{{ profile.get('steel_poisson', '') }}" placeholder="0,3"></div>
+<div><label>Предел прочности σв, МПа</label><input type="text" name="steel_ultimate_mpa" value="{{ profile.get('steel_ultimate_mpa', '') }}" placeholder="480"></div>
+<div><label>Предел текучести σт, МПа</label><input type="text" name="steel_yield_mpa" value="{{ profile.get('steel_yield_mpa', '') }}" placeholder="325"></div>
+<div><label>Относительное удлинение δ, %</label><input type="text" name="elongation_pct" value="{{ profile.get('elongation_pct', '') }}" placeholder="21"></div>
+<div><label>Для толщин стенок, мм</label><input type="text" name="steel_thickness_range" value="{{ profile.get('steel_thickness_range', '') }}" placeholder="9,01-25"></div>
+</div>
+<p><button class="btn">Сохранить профиль</button></p>
+</form>
+</details>
+<script>
+function fillSteel(grade){
+  var P={
+    '09Г2С':{steel_name:'09Г2С',steel_standard:'ГОСТ 19281-2014',steel_density:'7850',steel_e_mpa:'206000',steel_poisson:'0,3',steel_ultimate_mpa:'480',steel_yield_mpa:'325',elongation_pct:'21',steel_thickness_range:'9,01-25'},
+    'Ст3сп5':{steel_name:'Ст3сп5',steel_standard:'ГОСТ 380-2005',steel_density:'7850',steel_e_mpa:'206000',steel_poisson:'0,3',steel_ultimate_mpa:'380',steel_yield_mpa:'245',elongation_pct:'25',steel_thickness_range:'4-20'},
+    '16Г2АФ':{steel_name:'16Г2АФ',steel_standard:'ГОСТ 19281-2014',steel_density:'7850',steel_e_mpa:'206000',steel_poisson:'0,3',steel_ultimate_mpa:'590',steel_yield_mpa:'440',elongation_pct:'19',steel_thickness_range:'10-32'}
+  }[grade];
+  if(!P)return;
+  var f=document.getElementById('profile-form');
+  Object.keys(P).forEach(function(k){if(f.elements[k])f.elements[k].value=P[k]});
+}
+</script>{% endblock %}

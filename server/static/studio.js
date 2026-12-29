@@ -547,6 +547,7 @@ $("b-step").onclick = async () => {
   const b = $("b-step"); b.disabled = true; $("step-files").innerHTML = ""; $("step-msg").textContent = "Строю геометрию… обычно 20–60 секунд"; showErr("");
   try {
     const r = await fetch("/studio/step", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ csrf, project: buildProject(), structure: structFields() }) });
+    if (r.status === 401) throw new Error("Для построения STEP войдите или зарегистрируйтесь (бесплатно): /register или /login.");
     const d = await r.json(); if (!r.ok) throw new Error(d.error || "ошибка");
     for (let k = 0; k < 400; k++) {
       await new Promise((ok) => setTimeout(ok, 2000));
@@ -594,7 +595,8 @@ $("b-create").onclick = async () => {
   const b = $("b-create"); b.disabled = true; $("create-msg").textContent = "Строю модель…"; showErr("");
   try {
     const r = await fetch("/studio/create", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ csrf, title: S.title, project: buildProject(), structure: structFields(), loads: {} }) });
+      body: JSON.stringify({ csrf, title: S.title, project: buildProject(), structure: structFields(), loads: {}, from_gid: (editId && /^\d+$/.test(editId)) ? Number(editId) : null }) });
+    if (r.status === 401) throw new Error("Чтобы сохранить модель и перейти к нагрузкам, зарегистрируйтесь (бесплатно) или войдите: /register или /login.");
     const d = await r.json(); if (!r.ok) throw new Error(d.error || "ошибка");
     location.href = d.url;
   } catch (e) { b.disabled = false; $("create-msg").textContent = ""; showErr(e.message); }
@@ -642,7 +644,29 @@ function applyStructure(st) {
   $("nz-rows").innerHTML = "";
   (st.nozzles || []).forEach((z) => addNozzle({ name: z.name, shape: z.shape, width: z.width_mm, height: z.height_mm, z: z.height_m, angle: z.angle, t: z.thickness_mm, in: z.inside_mm, out: z.outside_mm }));
 }
-const editId = new URLSearchParams(location.search).get("edit");
+async function loadDemo() {
+  try {
+    say("Загружаю демо-проект РВС-10000…");
+    const r = await fetch("/demo/project.json", { credentials: "same-origin" });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Не удалось загрузить демо-проект");
+    loadProject(d.project);
+    if (d.title) $("p-title").value = d.title;
+    if (d.structure) {
+      const keep = d.project.beam_sections;
+      S.raw = Object.assign({}, S.raw, { beam_sections: keep });
+      applyStructure(d.structure);
+      S.raw = Object.assign({}, d.project);
+    }
+    loaded = true; titleTouched = true; readParams(); drawGrid(); refreshProfiles();
+    say("Загружен демо-проект «" + (d.title || "РВС-10000") + "» (12 поясов, локальная вмятина, патрубки и крыша). Переходите по шагам «Далее →».");
+  } catch (e) { say(e.message, true); showErr(e.message); }
+}
+const bDemo = $("b-demo");
+if (bDemo) bDemo.onclick = loadDemo;
+
+const qs = new URLSearchParams(location.search);
+const editId = qs.get("edit");
 if (editId && /^\d+$/.test(editId)) {
   fetch("/studio/edit/" + editId, { credentials: "same-origin" }).then((r) => r.json().then((d) => ({ ok: r.ok, d }))).then(({ ok, d }) => {
     if (!ok) throw new Error(d.error || "Не удалось загрузить генерацию");
@@ -652,5 +676,7 @@ if (editId && /^\d+$/.test(editId)) {
     loaded = true; readParams(); drawGrid(); refreshProfiles();
     say("Загружена генерация №" + editId + ": правьте данные и нажмите «Создать модель» на последнем шаге — будет создана новая генерация, прежняя останется без изменений.");
   }).catch((e) => { say(e.message, true); showErr(e.message); });
+} else if (qs.get("demo") === "1") {
+  loadDemo();
 }
 refreshProfiles();

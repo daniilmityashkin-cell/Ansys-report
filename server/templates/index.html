@@ -5,8 +5,9 @@
 <h1>Сложная геометрия.<br><em>Точные решения.</em></h1>
 <p>От замеров резервуара до модели Ansys и технического отчёта.</p>
 <p class="hero-tagline">Весь путь — в одной инженерной среде.</p>
-<div class="hero-actions"><a class="btn light" href="#workflow">Как это работает <span>↗</span></a>
-<a class="btn" href="{% if user %}/studio{% else %}/register{% endif %}">Начать проект <span>↗</span></a></div>
+<div class="hero-actions">{% if user %}<form method="post" action="/demo/start" style="display:inline;margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn">Демо-проект в 1 клик <span>↗</span></button></form>{% else %}<a class="btn" href="/studio?demo=1">Демо-проект в 1 клик <span>↗</span></a>{% endif %}
+<a class="btn light" href="/sample-report.pdf" target="_blank" rel="noopener">Образец PDF-отчёта</a>
+<a class="btn light" href="{% if user %}/studio{% else %}/register{% endif %}">Начать проект <span>↗</span></a></div>
 <div class="solar-stage" aria-hidden="true"></div>
 <div class="workspace-preview" aria-label="Иллюстрация рабочей среды, демонстрационные данные">
 <div class="preview-top"><b>ANSYS<span> REPORT</span></b><span>Геометрия　 /　 Расчёт　 /　 Отчёт</span><span class="preview-demo">ДЕМО</span></div>
@@ -32,6 +33,16 @@
 <div class="card"><div class="ico">▤</div><div><b>Отчёт по геометрии</b><span class="d">Word с таблицами, допусками и рисунками</span></div></div>
 <div class="card"><div class="ico">◎</div><div><b>Интерактивный просмотр</b><span class="d">Развёртка и 3D стенки в браузере</span></div></div>
 </div></section>
+
+<section id="sample-report">
+<div class="sec"><span class="pill">Образец результата</span><h2>Посмотрите готовый отчёт до регистрации</h2><p>Реальный шаблон технического отчёта с титульным листом, таблицами по поясам, формулами и графиками для РВС-10000.</p></div>
+<div class="card" style="max-width:760px;margin:0 auto;display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+<div><b>Технический отчёт РВС-10000 (демо Т-101)</b><p class="muted" style="margin:6px 0 0">6-страничный PDF-обзор и полный редактируемый Word (.docx) со структурой ГОСТ Р 58622 / ГОСТ 31385.</p></div>
+<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+<a class="btn" href="/sample-report.pdf" target="_blank" rel="noopener">Открыть PDF</a>
+<a class="btn light" href="/sample-report.docx">Скачать Word (.docx)</a>
+{% if user %}<form method="post" action="/demo/start" style="display:inline;margin:0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn light">Открыть демо-проект</button></form>{% else %}<a class="btn light" href="/studio?demo=1">Открыть демо-проект</a>{% endif %}
+</div></div></section>
 
 <section id="pricing">
 <div class="sec"><span class="pill">Тарифы</span><h2>Прозрачные цены</h2></div>

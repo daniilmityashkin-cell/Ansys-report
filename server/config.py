@@ -24,7 +24,7 @@ def _packs(text: str) -> dict:
 class Settings:
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ASR_DATA_DIR", "server_data")))
     db_url: str = field(default_factory=lambda: os.environ.get("ASR_DB_URL", ""))
-    secret_key: str = field(default_factory=lambda: os.environ.get("ASR_SECRET") or "")      # пусто: берётся из data_dir/secret.key (создаётся один раз, сессии и токены помощника переживают перезапуск)
+    secret_key: str = field(default_factory=lambda: os.environ.get("ASR_SECRET") or "")      # пусто: берётся из data_dir/secret.key (создаётся один раз, сессии и токены воркера переживают перезапуск)
     https_only: bool = field(default_factory=lambda: _bool("ASR_HTTPS_ONLY", False))     # на боевом сервере: 1
     base_url: str = field(default_factory=lambda: os.environ.get("ASR_BASE_URL", "http://127.0.0.1:8000"))
     payment_provider: str = field(default_factory=lambda: os.environ.get("ASR_PAYMENT_PROVIDER", "fake"))
@@ -34,7 +34,7 @@ class Settings:
     inline_jobs: bool = field(default_factory=lambda: _bool("ASR_INLINE_JOBS", False))   # тесты: считать в этом же процессе
     max_reg_per_ip: int = field(default_factory=lambda: int(os.environ.get("ASR_MAX_REG_PER_IP", "3")))     # регистраций с одного IP за сутки
     max_drafts_per_day: int = field(default_factory=lambda: int(os.environ.get("ASR_MAX_DRAFTS_PER_DAY", "30")))
-    public_url: str = field(default_factory=lambda: os.environ.get("ASR_PUBLIC_URL", ""))      # адрес сайта для помощника на компьютере заказчика (если за прокси)
+    public_url: str = field(default_factory=lambda: os.environ.get("ASR_PUBLIC_URL", ""))      # публичный адрес сайта для ссылок в письмах и воркере (если за прокси)
     trust_proxy: bool = field(default_factory=lambda: _bool("ASR_TRUST_PROXY", False))          # IP клиента из X-Forwarded-For (за прокси)
     demo: bool = field(default_factory=lambda: _bool("ASR_DEMO", False))          # демо-версия для показа: сборка отчёта в Ansys отключена
     first_generation_free: bool = field(default_factory=lambda: _bool("ASR_FIRST_FREE", False))  # первая генерация на аккаунте бесплатна
@@ -44,7 +44,6 @@ class Settings:
         e.strip().lower() for e in os.environ.get("ASR_ADMIN_EMAILS", "").split(",") if e.strip()))      # доступ в CRM /admin
     crm_url: str = field(default_factory=lambda: os.environ.get("ASR_CRM_URL", "").strip())        # CRM (crm/): адрес, например http://127.0.0.1:8100
     crm_token: str = field(default_factory=lambda: os.environ.get("ASR_CRM_TOKEN", "").strip())    # токен API CRM (CRM_API_TOKEN)
-    server_calc: bool = field(default_factory=lambda: _bool("ASR_SERVER_CALC", True))   # расчёт в Ansys на нашем сервере (очередь), а не у заказчика
     worker_token: str = field(default_factory=lambda: os.environ.get("ASR_WORKER_TOKEN", "").strip())   # токен расчётного сервера (пусто - data_dir/worker_token.txt)
     workers: int = field(default_factory=lambda: int(os.environ.get("ASR_WORKERS", "2")))
     # почта (сброс пароля, подтверждение email); пусто — письма пишутся в data_dir/mail_outbox.log
